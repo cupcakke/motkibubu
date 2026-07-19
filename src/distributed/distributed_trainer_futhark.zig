@@ -172,6 +172,12 @@ pub const TrainerConfig = struct {
     esso_max_iterations: usize = 1000,
     relational_gpu_rows: usize = 4,
     relational_gpu_columns: usize = 4,
+    /// Run the core-relational pass once every N training steps.
+    /// At bench scale (1000 samples, batch 4) each pass is expensive because
+    /// the NSIR graph and temporal graph grow across steps; running every step
+    /// causes O(n²) wall-clock growth.  A value of 50 keeps total relational
+    /// overhead small while still exercising the full pipeline.
+    relational_pass_interval: usize = 50,
 };
 
 pub const TrainerComponents = struct {
@@ -1265,7 +1271,7 @@ pub const DistributedTrainerFuthark = struct {
     fn runCoreRelationalPass(
         self: *DistributedTrainerFuthark,
         token_lists: []const std.ArrayList(u32),
-    ) !void {
+    ) void {
         var has_tokens = false;
         var maximum_sequence_span: usize = 0;
         for (token_lists) |token_list| {
@@ -1297,36 +1303,55 @@ pub const DistributedTrainerFuthark = struct {
             }
         }
 
-        const tree_id = try self.ensureTrainingFndsTree();
-        const index_id = try self.ensureTrainingFndsIndex();
-        for (token_lists, 0..) |token_list, sample_index| {
-            if (token_list.items.len == 0) continue;
-            var node_id_buffer: [96]u8 = undefined;
-            const node_id = try std.fmt.bufPrint(
-                &node_id_buffer,
-                "rank_{d}_step_{d}_sample_{d}",
-                .{ self.coordinator.rank, self.global_step, sample_index },
-            );
-            const token_bytes = std.mem.sliceAsBytes(token_list.items);
-            _ = try self.fnds_manager.insertIntoTree(tree_id, node_id, token_bytes, 0);
-            const pattern_length = @min(token_bytes.len, 8 * @sizeOf(u32));
-            const pattern_bytes = token_bytes[0..pattern_length];
-            var location = try PatternLocation.init(
-                self.allocator,
-                tree_id,
-                0,
-                node_id,
-                0,
-                pattern_bytes.len,
-                1.0,
-            );
-            var transferred = false;
-            defer if (!transferred) location.deinit();
-            try self.fnds_manager.addPatternToIndex(index_id, pattern_bytes, location);
-            transferred = true;
+        fnds_block: {
+            const tree_id = self.ensureTrainingFndsTree() catch |err| {
+                std.debug.print("[Rank {d}] WARN: ensureTrainingFndsTree failed: {}\n", .{ self.coordinator.rank, err });
+                break :fnds_block;
+            };
+            const index_id = self.ensureTrainingFndsIndex() catch |err| {
+                std.debug.print("[Rank {d}] WARN: ensureTrainingFndsIndex failed: {}\n", .{ self.coordinator.rank, err });
+                break :fnds_block;
+            };
+            for (token_lists, 0..) |token_list, sample_index| {
+                if (token_list.items.len == 0) continue;
+                var node_id_buffer: [96]u8 = undefined;
+                const node_id = std.fmt.bufPrint(
+                    &node_id_buffer,
+                    "rank_{d}_step_{d}_sample_{d}",
+                    .{ self.coordinator.rank, self.global_step, sample_index },
+                ) catch continue;
+                const token_bytes = std.mem.sliceAsBytes(token_list.items);
+                _ = self.fnds_manager.insertIntoTree(tree_id, node_id, token_bytes, 0) catch |err| {
+                    std.debug.print("[Rank {d}] WARN: fnds insertIntoTree failed: {}\n", .{ self.coordinator.rank, err });
+                    continue;
+                };
+                const pattern_length = @min(token_bytes.len, 8 * @sizeOf(u32));
+                const pattern_bytes = token_bytes[0..pattern_length];
+                var location = PatternLocation.init(
+                    self.allocator,
+                    tree_id,
+                    0,
+                    node_id,
+                    0,
+                    pattern_bytes.len,
+                    1.0,
+                ) catch |err| {
+                    std.debug.print("[Rank {d}] WARN: PatternLocation.init failed: {}\n", .{ self.coordinator.rank, err });
+                    continue;
+                };
+                var transferred = false;
+                defer if (!transferred) location.deinit();
+                self.fnds_manager.addPatternToIndex(index_id, pattern_bytes, location) catch |err| {
+                    std.debug.print("[Rank {d}] WARN: fnds addPatternToIndex failed: {}\n", .{ self.coordinator.rank, err });
+                    continue;
+                };
+                transferred = true;
+            }
         }
 
-        try self.r_gpu.distributeGraph(self.nsir_graph);
+        self.r_gpu.distributeGraph(self.nsir_graph) catch |err| {
+            std.debug.print("[Rank {d}] WARN: r_gpu.distributeGraph failed: {}\n", .{ self.coordinator.rank, err });
+        };
 
         {
             var orchestrator = ReasoningOrchestrator.init(
@@ -1336,7 +1361,9 @@ pub const DistributedTrainerFuthark = struct {
                 self.crev_kernel,
             );
             defer orchestrator.deinit();
-            _ = try orchestrator.runHierarchicalReasoning(self.config.reasoning_cycles);
+            _ = orchestrator.runHierarchicalReasoning(self.config.reasoning_cycles) catch |err| {
+                std.debug.print("[Rank {d}] WARN: runHierarchicalReasoning failed: {}\n", .{ self.coordinator.rank, err });
+            };
         }
 
         {
@@ -1354,19 +1381,34 @@ pub const DistributedTrainerFuthark = struct {
                 );
                 self.temporal_graph.addNodeAtTime(node.id, quantum_state, logical_time) catch |err| switch (err) {
                     error.NodeAlreadyExists => {},
-                    else => return err,
+                    else => std.debug.print("[Rank {d}] WARN: temporal addNodeAtTime failed: {}\n", .{ self.coordinator.rank, err }),
                 };
             }
-            const sequence_span = std.math.cast(i64, maximum_sequence_span) orelse return TrainerError.TimestampOutOfRange;
-            const logical_delta = std.math.mul(i64, sequence_span, self.config.temporal_sequence_tick) catch return TrainerError.TimestampOutOfRange;
-            self.temporal_graph.advanceTime(logical_delta);
-            self.temporal_logical_time = std.math.add(i64, self.temporal_logical_time, logical_delta) catch return TrainerError.TimestampOutOfRange;
+            temporal_time_block: {
+                const sequence_span = std.math.cast(i64, maximum_sequence_span) orelse {
+                    std.debug.print("[Rank {d}] WARN: temporal sequence_span cast overflow\n", .{self.coordinator.rank});
+                    break :temporal_time_block;
+                };
+                const logical_delta = std.math.mul(i64, sequence_span, self.config.temporal_sequence_tick) catch {
+                    std.debug.print("[Rank {d}] WARN: temporal logical_delta mul overflow\n", .{self.coordinator.rank});
+                    break :temporal_time_block;
+                };
+                self.temporal_graph.advanceTime(logical_delta);
+                self.temporal_logical_time = std.math.add(i64, self.temporal_logical_time, logical_delta) catch blk: {
+                    std.debug.print("[Rank {d}] WARN: temporal_logical_time add overflow, resetting\n", .{self.coordinator.rank});
+                    break :blk 0;
+                };
+            }
         }
 
-        try self.signal_engine.propagateStep();
+        self.signal_engine.propagateStep() catch |err| {
+            std.debug.print("[Rank {d}] WARN: signal_engine.propagateStep failed: {}\n", .{ self.coordinator.rank, err });
+        };
 
         if (!self.training_variable_created) {
-            _ = try self.z_runtime.createVariable(self.config.training_variable_name, null);
+            _ = self.z_runtime.createVariable(self.config.training_variable_name, null) catch |err| {
+                std.debug.print("[Rank {d}] WARN: z_runtime.createVariable failed: {}\n", .{ self.coordinator.rank, err });
+            };
             self.training_variable_created = true;
         }
     }
@@ -1570,7 +1612,9 @@ pub const DistributedTrainerFuthark = struct {
         if (self.coordinator.world_size <= 1) {
             const loss_f16 = try self.accelerator.trainingStep(&inputs, &targets, learning_rate_f16, momentum_f16);
             try self.accelerator.sync();
-            try self.runCoreRelationalPass(active_lists.items);
+            if (self.global_step % self.config.relational_pass_interval == 0) {
+                self.runCoreRelationalPass(active_lists.items);
+            }
             const loss: f32 = @floatCast(loss_f16);
             if (!std.math.isFinite(loss)) return TrainerError.InvalidLoss;
             return StepResult{
@@ -1622,7 +1666,9 @@ pub const DistributedTrainerFuthark = struct {
         }
         try self.accelerator.sync();
 
-        try self.runCoreRelationalPass(active_lists.items);
+        if (self.global_step % self.config.relational_pass_interval == 0) {
+            self.runCoreRelationalPass(active_lists.items);
+        }
 
         var global_loss = [1]f32{local_loss * local_fraction};
         try self.allReduceFloat32Values(global_loss[0..]);

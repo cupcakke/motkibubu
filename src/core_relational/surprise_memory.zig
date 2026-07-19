@@ -240,11 +240,11 @@ pub const SurpriseMemoryManager = struct {
         return result;
     }
 
-    fn clearPresence(presence: *[BIGRAM_WORDS]u64) void {
-        @memset(presence[0..], 0);
+    fn clearPresence(presence: []u64) void {
+        @memset(presence, 0);
     }
 
-    fn setPresenceBit(presence: *[BIGRAM_WORDS]u64, key: usize) bool {
+    fn setPresenceBit(presence: []u64, key: usize) bool {
         const word_index = key >> 6;
         const bit_index: u6 = @intCast(key & 63);
         const mask = @as(u64, 1) << bit_index;
@@ -255,7 +255,7 @@ pub const SurpriseMemoryManager = struct {
         return !was_set;
     }
 
-    fn buildBigramPresence(data: []const u8, presence: *[BIGRAM_WORDS]u64) usize {
+    fn buildBigramPresence(data: []const u8, presence: []u64) usize {
         clearPresence(presence);
         if (data.len < 2) {
             if (data.len == 1) {
@@ -287,26 +287,6 @@ pub const SurpriseMemoryManager = struct {
             distinct += 1;
         }
         return distinct;
-    }
-
-    fn computeJaccardDistance(data_a: []const u8, data_b: []const u8) f64 {
-        var set_a: [BIGRAM_WORDS]u64 = undefined;
-        var set_b: [BIGRAM_WORDS]u64 = undefined;
-        const count_a = buildBigramPresence(data_a, &set_a);
-        const count_b = buildBigramPresence(data_b, &set_b);
-
-        if (count_a == 0 and count_b == 0) return 0.0;
-
-        var intersection_count: usize = 0;
-        var union_count: usize = 0;
-        var idx: usize = 0;
-        while (idx < BIGRAM_WORDS) : (idx += 1) {
-            intersection_count += @popCount(set_a[idx] & set_b[idx]);
-            union_count += @popCount(set_a[idx] | set_b[idx]);
-        }
-        if (union_count == 0) return 0.0;
-        const similarity = @as(f64, @floatFromInt(intersection_count)) / @as(f64, @floatFromInt(union_count));
-        return sanitizeUnit(1.0 - similarity, 0.0);
     }
 
     fn computeHashDistance(hash_a: [HASH_SIZE]u8, hash_b: [HASH_SIZE]u8) f64 {
@@ -359,6 +339,13 @@ pub const SurpriseMemoryManager = struct {
     }
 
     fn sampleExistingBlocksLocked(self: *Self, new_data: []const u8, exclude_block_id: ?[HASH_SIZE]u8) !struct { min_jaccard: f64, min_hash: f64, compared: usize } {
+        const set_a = try self.allocator.alloc(u64, BIGRAM_WORDS);
+        defer self.allocator.free(set_a);
+        const set_b = try self.allocator.alloc(u64, BIGRAM_WORDS);
+        defer self.allocator.free(set_b);
+
+        const count_a = buildBigramPresence(new_data, set_a);
+
         const block_count = self.storage.storage.count();
         const max_samples = @min(block_count, JACCARD_SAMPLE_SIZE);
         const new_hash = computeContentHash(new_data);
@@ -381,7 +368,27 @@ pub const SurpriseMemoryManager = struct {
                 continue;
             }
             const existing_block = entry.value_ptr;
-            const jaccard = computeJaccardDistance(new_data, existing_block.data);
+
+            const count_b = buildBigramPresence(existing_block.data, set_b);
+            var jaccard: f64 = 0.0;
+            if (count_a == 0 and count_b == 0) {
+                jaccard = 0.0;
+            } else {
+                var intersection_count: usize = 0;
+                var union_count: usize = 0;
+                var idx: usize = 0;
+                while (idx < BIGRAM_WORDS) : (idx += 1) {
+                    intersection_count += @popCount(set_a[idx] & set_b[idx]);
+                    union_count += @popCount(set_a[idx] | set_b[idx]);
+                }
+                if (union_count == 0) {
+                    jaccard = 0.0;
+                } else {
+                    const similarity = @as(f64, @floatFromInt(intersection_count)) / @as(f64, @floatFromInt(union_count));
+                    jaccard = sanitizeUnit(1.0 - similarity, 0.0);
+                }
+            }
+
             if (jaccard < min_jaccard_dist) min_jaccard_dist = jaccard;
             const hash_dist = computeHashDistance(new_hash, existing_block.content_hash);
             if (hash_dist < min_hash_dist) min_hash_dist = hash_dist;

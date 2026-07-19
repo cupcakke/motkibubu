@@ -127,9 +127,9 @@ pub const ProcessingCore = struct {
 
     pub fn createLocalGraph(self: *ProcessingCore) !*SelfSimilarRelationalGraph {
         const graph = try self.allocator.create(SelfSimilarRelationalGraph);
+        errdefer self.allocator.destroy(graph);
         graph.* = try SelfSimilarRelationalGraph.init(self.allocator);
-        self.local_graph = graph;
-        self.local_graph_owned = true;
+        self.setLocalGraph(graph, true);
         return graph;
     }
 
@@ -296,6 +296,7 @@ pub const AsynchronousNoC = struct {
             .message_sequence = 0,
             .allocator = allocator,
         };
+        errdefer noc.deinit();
         try noc.initializeCores();
         try noc.buildRoutingTable();
         return noc;
@@ -330,6 +331,8 @@ pub const AsynchronousNoC = struct {
             var x: usize = 0;
             while (x < self.grid_width) : (x += 1) {
                 var core = ProcessingCore.init(self.allocator, core_id, x, y);
+                var core_transferred = false;
+                defer if (!core_transferred) core.deinit();
                 if (x > 0) {
                     try core.addNeighbor(core_id - 1);
                 }
@@ -342,7 +345,8 @@ pub const AsynchronousNoC = struct {
                 if (y < self.grid_height - 1) {
                     try core.addNeighbor(core_id + self.grid_width);
                 }
-                try self.cores.put(core_id, core);
+                try self.cores.putNoClobber(core_id, core);
+                core_transferred = true;
                 core_id += 1;
             }
         }
@@ -357,8 +361,11 @@ pub const AsynchronousNoC = struct {
                 const dst_id = dst_entry.key_ptr.*;
                 if (src_id != dst_id) {
                     const route_key = RouteKey{ .source = src_id, .destination = dst_id };
-                    const path = try self.computeXYRoute(src_id, dst_id);
-                    try self.routing_table.put(route_key, path);
+                    var path = try self.computeXYRoute(src_id, dst_id);
+                    var path_transferred = false;
+                    defer if (!path_transferred) path.deinit();
+                    try self.routing_table.putNoClobber(route_key, path);
+                    path_transferred = true;
                 }
             }
         }
@@ -417,24 +424,24 @@ pub const AsynchronousNoC = struct {
     pub fn routeMessages(self: *AsynchronousNoC) !usize {
         var routed_count: usize = 0;
         while (self.message_buffer.count() > 0) {
-            const entry = self.message_buffer.remove();
-            const message = entry.message;
+            var entry = self.message_buffer.remove();
+            defer entry.message.deinit();
 
-            const route_key = RouteKey{ .source = message.source_core, .destination = message.target_core };
+            const route_key = RouteKey{ .source = entry.message.source_core, .destination = entry.message.target_core };
             if (self.routing_table.get(route_key)) |path| {
                 if (path.items.len > 1) {
-                    self.total_hops += path.items.len - 1;
+                    self.total_hops = std.math.add(usize, self.total_hops, path.items.len - 1) catch return error.Overflow;
                 }
             }
 
-            if (self.cores.getPtr(message.target_core)) |target_core| {
-                const msg_clone = try message.clone(self.allocator);
-                try target_core.enqueueMessage(msg_clone);
-                routed_count += 1;
+            if (self.cores.getPtr(entry.message.target_core)) |target_core| {
+                var message_clone = try entry.message.clone(self.allocator);
+                var clone_transferred = false;
+                defer if (!clone_transferred) message_clone.deinit();
+                try target_core.enqueueMessage(message_clone);
+                clone_transferred = true;
+                routed_count = std.math.add(usize, routed_count, 1) catch return error.Overflow;
             }
-
-            var msg_copy = entry.message;
-            msg_copy.deinit();
         }
         return routed_count;
     }
@@ -686,7 +693,7 @@ pub const GraphIsomorphismProcessor = struct {
                 if (source_in_subgraph and target_in_subgraph) {
                     for (edge_entry.value_ptr.items) |edge| {
                         const edge_clone = try edge.clone(self.allocator);
-                        try subgraph.addEdge(edge_clone);
+                        try subgraph.addEdge(edge_clone.source, edge_clone.target, edge_clone);
                     }
                 }
             }
@@ -769,26 +776,32 @@ pub const DynamicEdgeWeighting = struct {
     }
 
     pub fn updateWeight(self: *DynamicEdgeWeighting, source: []const u8, target: []const u8, current_weight: f64, feedback: f64) !f64 {
+        if (!std.math.isFinite(current_weight) or !std.math.isFinite(feedback) or !std.math.isFinite(self.learning_rate)) return error.InvalidWeight;
+        const delta = self.learning_rate * feedback;
+        var new_weight = current_weight + delta;
+        if (!std.math.isFinite(new_weight)) return error.InvalidWeight;
+        new_weight = @max(0.0, @min(1.0, new_weight));
+
+        const lookup_key = EdgeKeyForWeighting{ .source = source, .target = target };
+        if (self.weight_history.getPtr(lookup_key)) |history| {
+            try history.append(new_weight);
+            return new_weight;
+        }
+
         const source_copy = try self.allocator.dupe(u8, source);
         errdefer self.allocator.free(source_copy);
         const target_copy = try self.allocator.dupe(u8, target);
         errdefer self.allocator.free(target_copy);
 
-        try self.key_storage.append(source_copy);
-        try self.key_storage.append(target_copy);
+        var history = ArrayList(f64).init(self.allocator);
+        errdefer history.deinit();
+        try history.append(new_weight);
+        try self.key_storage.ensureUnusedCapacity(2);
 
-        const key = EdgeKeyForWeighting{ .source = source_copy, .target = target_copy };
-
-        var result = try self.weight_history.getOrPut(key);
-        if (!result.found_existing) {
-            result.value_ptr.* = ArrayList(f64).init(self.allocator);
-        }
-
-        const delta = self.learning_rate * feedback;
-        var new_weight = current_weight + delta;
-        new_weight = @max(0.0, @min(1.0, new_weight));
-
-        try result.value_ptr.append(new_weight);
+        const owned_key = EdgeKeyForWeighting{ .source = source_copy, .target = target_copy };
+        try self.weight_history.putNoClobber(owned_key, history);
+        self.key_storage.appendAssumeCapacity(source_copy);
+        self.key_storage.appendAssumeCapacity(target_copy);
         return new_weight;
     }
 
@@ -1184,6 +1197,13 @@ pub const RelationalGraphProcessingUnit = struct {
         self.global_graph_owned = owned;
     }
 
+    pub fn clearLocalGraphs(self: *RelationalGraphProcessingUnit) !void {
+        var core_iter = self.noc.cores.iterator();
+        while (core_iter.next()) |entry| {
+            _ = try entry.value_ptr.createLocalGraph();
+        }
+    }
+
     pub fn distributeGraph(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph) !void {
         var node_list = ArrayList([]const u8).init(self.allocator);
         defer node_list.deinit();
@@ -1198,14 +1218,13 @@ pub const RelationalGraphProcessingUnit = struct {
 
         var core_iter = self.noc.cores.iterator();
         while (core_iter.next()) |entry| {
+            _ = try entry.value_ptr.createLocalGraph();
             if (entry.value_ptr.state != .power_gated) {
                 try cores_available.append(entry.key_ptr.*);
             }
         }
 
-        if (cores_available.items.len == 0) {
-            return;
-        }
+        if (cores_available.items.len == 0) return;
 
         const nodes_per_core = node_list.items.len / cores_available.items.len;
         const remainder = node_list.items.len % cores_available.items.len;
@@ -1218,13 +1237,16 @@ pub const RelationalGraphProcessingUnit = struct {
             const end_idx = start_idx + nodes_per_core + extra;
 
             if (self.noc.getCore(core_id)) |core| {
-                var local_graph = try core.createLocalGraph();
+                const local_graph = core.local_graph orelse return error.LocalGraphUnavailable;
                 const core_nodes = node_list.items[start_idx..end_idx];
 
                 for (core_nodes) |node_id| {
                     if (graph.nodes.get(node_id)) |node| {
-                        const node_clone = try node.clone(self.allocator);
+                        var node_clone = try node.clone(self.allocator);
+                        var node_transferred = false;
+                        defer if (!node_transferred) node_clone.deinit();
                         try local_graph.addNode(node_clone);
+                        node_transferred = true;
                     }
                 }
 
@@ -1239,7 +1261,7 @@ pub const RelationalGraphProcessingUnit = struct {
                         if (std.mem.eql(u8, key.target, node_id)) target_in_core = true;
                     }
 
-                    if (source_in_core or target_in_core) {
+                    if (source_in_core and target_in_core) {
                         for (edge_entry.value_ptr.items) |edge| {
                             const edge_clone = try edge.clone(self.allocator);
                             try local_graph.addEdge(edge_clone.source, edge_clone.target, edge_clone);
@@ -1437,7 +1459,7 @@ pub const RelationalGraphProcessingUnit = struct {
             while (edge_iter.next()) |edge_entry| {
                 for (edge_entry.value_ptr.items) |edge| {
                     const edge_clone = try edge.clone(self.allocator);
-                    try new_global.addEdge(edge_clone);
+                    try new_global.addEdge(edge_clone.source, edge_clone.target, edge_clone);
                 }
             }
         }
@@ -1730,4 +1752,3 @@ test "RelationalGraphProcessingUnit managePower" {
     const stats = rpgu.getStatistics();
     try testing.expectEqual(@as(usize, 4), stats.total_cores);
 }
-
