@@ -851,9 +851,8 @@ pub const DistributedTrainerFuthark = struct {
             std.fs.openDirAbsolute(dir_path, .{}) catch return
         else
             std.fs.cwd().openDir(dir_path, .{}) catch return;
-        var mutable_dir = dir;
-        defer mutable_dir.close();
-        mutable_dir.sync() catch {};
+        defer dir.close();
+        std.posix.fsync(dir.fd) catch {};
     }
 
     fn writeF32(writer: anytype, value: f32) !void {
