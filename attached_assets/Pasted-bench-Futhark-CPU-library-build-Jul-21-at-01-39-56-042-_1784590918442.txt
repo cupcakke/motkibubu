@@ -1,0 +1,45 @@
+bench] Futhark CPU library build
+Jul 21 at 01:39:56.042
+[bench] >>> futhark c --library /workspace/jaide/src/hw/accel/futhark_kernels.fut -o /workspace/jaide/src/hw/accel/futhark_kernels  (cwd=/workspace/jaide)
+Jul 21 at 01:39:56.436
+Error at /workspace/jaide/src/hw/accel/futhark_kernels.fut:887:39-76:
+Jul 21 at 01:39:56.437
+Initial loop values do not have expected type.
+Jul 21 at 01:39:56.438
+Expected: ([half][half + 1]f16, [half][half + 1]f16, [loop_d₃₃][half * 2]f16)
+Jul 21 at 01:39:56.439
+Actual:   ([half][half + 1]f16, [half][half + 1]f16, [n][d]f16)
+Jul 21 at 01:39:56.439
+
+Jul 21 at 01:39:56.439
+Sizes "half * 2" and "d" do not match.
+Jul 21 at 01:39:56.440
+When matching types of record field "2".
+Jul 21 at 01:39:56.441
+If you find this error message confusing, uninformative, or wrong, please open an issue:
+Jul 21 at 01:39:56.441
+  https://github.com/diku-dk/futhark/issues
+Jul 21 at 01:39:56.458
+[bench] <<< exit=2  dt=0.42s
+Jul 21 at 01:39:56.460
+Traceback (most recent call last):
+Jul 21 at 01:39:56.461
+  File "/pkg/modal/_runtime/container_io_manager.py", line 915, in handle_input_exception
+    yield
+Jul 21 at 01:39:56.461
+  File "/pkg/modal/_container_entrypoint.py", line 189, in run_input_sync
+    values = io_context.call_function_sync()
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Jul 21 at 01:39:56.461
+  File "/pkg/modal/_runtime/container_io_manager.py", line 218, in call_function_sync
+    expected_value_or_values = self.finalized_function.callable(*args, **kwargs)
+                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/root/modal_status_bench.py", line 275, in prepare_cpu
+    _run_futhark_kernels(project_dir, env)
+Jul 21 at 01:39:56.461
+  File "/root/modal_status_bench.py", line 218, in _run_futhark_kernels
+    _run(
+  File "/root/modal_status_bench.py", line 155, in _run
+    raise SystemExit(f"command failed rc={proc.returncode}: {' '.join(cmd)}")
+Jul 21 at 01:39:56.461
+SystemExit: command failed rc=2: futhark c --library /workspace/jaide/src/hw/accel/futhark_kernels.fut -o /workspace/jaide/src/hw/accel/futhark_kernels

@@ -879,16 +879,15 @@ let rsf_backward_full [n][half] (input: [n][half*2]f16) (grad_output: [n][half*2
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
   (clip_min: f16) (clip_max: f16)
   : ([half][half+1]f16, [half][half+1]f16, [n][half*2]f16) =
-  let d = half * 2
   let zero_mat_ws = replicate half (replicate (half+1) (f16.i32 0))
   let zero_mat_wt = replicate half (replicate (half+1) (f16.i32 0))
-  let zero_g_in = replicate n (replicate d (f16.i32 0))
+  let zero_g_in = replicate n (replicate (half*2) (f16.i32 0))
   let (acc_ws, acc_wt, acc_g_in) =
     loop (acc_ws, acc_wt, acc_g_in) = (zero_mat_ws, zero_mat_wt, zero_g_in) for i < n do
       let row = input[i]
       let g_row = grad_output[i]
       let x1 = row[0:half] :> [half]f16
-      let x2 = row[half:d] :> [half]f16
+      let x2 = row[half:half*2] :> [half]f16
       let pre_scale = map (\j ->
         weights_s[j][half] f16.+ f16.sum (map2 (\w x -> w f16.* x) (weights_s[j][0:half] :> [half]f16) x2)
       ) (iota half)
@@ -898,7 +897,7 @@ let rsf_backward_full [n][half] (input: [n][half*2]f16) (grad_output: [n][half*2
       ) pre_scale
       let y1 = map2 (\a b -> a f16.* b) x1 scale
       let dy1 = g_row[0:half] :> [half]f16
-      let dy2 = g_row[half:d] :> [half]f16
+      let dy2 = g_row[half:half*2] :> [half]f16
       let dy1_total = map2 (\dy1_j j ->
         dy1_j f16.+ f16.sum (map (\k -> weights_t[k][j] f16.* dy2[k]) (iota half))
       ) dy1 (iota half)
