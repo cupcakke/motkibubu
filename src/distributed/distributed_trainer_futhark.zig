@@ -847,7 +847,7 @@ pub const DistributedTrainerFuthark = struct {
 
     fn syncContainingDirectory(path: []const u8) void {
         const dir_path = std.fs.path.dirname(path) orelse ".";
-        const dir = if (std.fs.path.isAbsolute(dir_path))
+        var dir = if (std.fs.path.isAbsolute(dir_path))
             std.fs.openDirAbsolute(dir_path, .{}) catch return
         else
             std.fs.cwd().openDir(dir_path, .{}) catch return;
