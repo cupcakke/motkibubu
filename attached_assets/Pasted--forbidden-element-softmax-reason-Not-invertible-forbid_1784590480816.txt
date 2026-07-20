@@ -1,0 +1,86 @@
+[
+  {
+    "forbidden_element": "softmax",
+    "reason": "Not invertible"
+  },
+  {
+    "forbidden_element": "ReLU",
+    "reason": "Not invertible"
+  },
+  {
+    "forbidden_element": "GELU, SiLU, Swish",
+    "reason": "Not invertible"
+  },
+  {
+    "forbidden_element": "sigmoid, tanh",
+    "reason": "Not invertible"
+  },
+  {
+    "forbidden_element": "LayerNorm, BatchNorm, RMSNorm",
+    "reason": "Not invertible"
+  },
+  {
+    "forbidden_element": "Dropout",
+    "reason": "Not invertible (random zeroing)"
+  },
+  {
+    "forbidden_element": "Attention mechanism",
+    "reason": "O(n²), not bijective"
+  },
+  {
+    "forbidden_element": "Residual connection inside RSF",
+    "reason": "Generally not invertible"
+  },
+  {
+    "forbidden_element": "FRACTAL_SCALE ≠ 0.7071",
+    "reason": "OFTB roundtrip breaks"
+  },
+  {
+    "forbidden_element": "clip_min < -20 or clip_max > 20",
+    "reason": "validateClipRange error"
+  },
+  {
+    "forbidden_element": "On GPU: clip_min ≠ -5.0 or clip_max ≠ 5.0",
+    "reason": "layerGPUCompatible false"
+  },
+  {
+    "forbidden_element": "Weight matrix shape ≠ [dim × (dim+1)]",
+    "reason": "Serialization + Futhark kernel breaks"
+  },
+  {
+    "forbidden_element": "Separate bias tensor",
+    "reason": "Homogeneous coordinate invariant is broken"
+  },
+  {
+    "forbidden_element": "Odd dim",
+    "reason": "Futhark [half*2] type error"
+  },
+  {
+    "forbidden_element": "Modification of rsf_flow logic",
+    "reason": "Bijectivity is lost"
+  },
+  {
+    "forbidden_element": "Modification of rsf_scatter inv_sqrt2",
+    "reason": "OFTB invertibility is lost"
+  },
+  {
+    "forbidden_element": "Breaking the topology_hash → VPU → learning_rate chain",
+    "reason": "Relational feedback is lost"
+  },
+  {
+    "forbidden_element": "Setting any required field to null",
+    "reason": "Architecture invariant is broken"
+  },
+  {
+    "forbidden_element": "Modification of SAVE_VERSION = 5",
+    "reason": "Loading fails"
+  },
+  {
+    "forbidden_element": "Modification of checkpoint_version = 7",
+    "reason": "NSIR graph loading fails"
+  },
+  {
+    "forbidden_element": "Omitting the futhark_cpu_step dependency in a new executable",
+    "reason": "Build breaks"
+  }
+]
