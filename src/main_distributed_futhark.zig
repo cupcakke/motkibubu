@@ -1040,7 +1040,6 @@ pub fn main() !void {
 
         const components = TrainerComponents{
             .tokenizer = tokenizer,
-            .embedding_accel = null,
         };
 
         break :trainer_initialization try DistributedTrainerFuthark.initWithComponents(

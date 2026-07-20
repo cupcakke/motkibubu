@@ -34,13 +34,13 @@ IGNORE_PATTERNS = [
 ]
 
 GPU_SPEC = os.environ.get("JAIDE_BENCH_GPU", "B200+:1")
-TIMEOUT_SEC = int(os.environ.get("JAIDE_BENCH_TIMEOUT", "2400"))
-CPU_TIMEOUT_SEC = int(os.environ.get("JAIDE_CPU_TIMEOUT", "3600"))
-MODEL_DIM = int(os.environ.get("JAIDE_BENCH_MODEL_DIM", "512"))
-NUM_LAYERS = int(os.environ.get("JAIDE_BENCH_LAYERS", "8"))
-BATCH_SIZE = int(os.environ.get("JAIDE_BENCH_BATCH", "4"))
+TIMEOUT_SEC = int(os.environ.get("JAIDE_BENCH_TIMEOUT", "86400"))
+CPU_TIMEOUT_SEC = int(os.environ.get("JAIDE_CPU_TIMEOUT", "7200"))
+MODEL_DIM = int(os.environ.get("JAIDE_BENCH_MODEL_DIM", "5120"))
+NUM_LAYERS = int(os.environ.get("JAIDE_BENCH_LAYERS", "54"))
+BATCH_SIZE = int(os.environ.get("JAIDE_BENCH_BATCH", "2"))
 EPOCHS = int(os.environ.get("JAIDE_BENCH_EPOCHS", "3"))
-SAMPLE_CAP = int(os.environ.get("JAIDE_BENCH_SAMPLE_CAP", "1000"))
+SAMPLE_CAP = int(os.environ.get("JAIDE_BENCH_SAMPLE_CAP", "50000"))
 MAX_SEQ_LEN = int(os.environ.get("JAIDE_BENCH_MAX_SEQ_LEN", "256"))
 LEARNING_RATE = os.environ.get("JAIDE_BENCH_LR", "0.0001")
 
@@ -350,7 +350,7 @@ def prepare_cpu(run_id: int) -> Dict[str, Any]:
     image=image,
     gpu=GPU_SPEC,
     cpu=(2.0, 8.0),
-    memory=(8192, 32768),
+    memory=(65536, 196608),
     timeout=TIMEOUT_SEC,
     volumes={
         str(DATA_MOUNT_PATH): data_volume,
@@ -468,7 +468,7 @@ def run_gpu_train_and_infer(
             cwd=project_dir,
             env=train_env,
             check=False,
-            timeout=1800,
+            timeout=72000,
         )
         phase_c_duration = time.time() - t0
 
