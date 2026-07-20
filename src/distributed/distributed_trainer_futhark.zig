@@ -1431,7 +1431,7 @@ pub const DistributedTrainerFuthark = struct {
             if (token_list.items.len == 0) continue;
             has_tokens = true;
             if (token_list.items.len > maximum_sequence_span) maximum_sequence_span = token_list.items.len;
-            var le_bytes = try self.allocator.alloc(u8, token_list.items.len * @sizeOf(u32));
+            const le_bytes = try self.allocator.alloc(u8, token_list.items.len * @sizeOf(u32));
             defer self.allocator.free(le_bytes);
             for (token_list.items, 0..) |tok, i| {
                 std.mem.writeInt(u32, le_bytes[i * 4 ..][0..4], tok, .little);
@@ -1493,7 +1493,7 @@ pub const DistributedTrainerFuthark = struct {
                     "rank_{d}_step_{d}_sample_{d}",
                     .{ self.coordinator.rank, self.global_step, sample_index },
                 ) catch continue;
-                var le_tok_bytes = self.allocator.alloc(u8, token_list.items.len * @sizeOf(u32)) catch continue;
+                const le_tok_bytes = self.allocator.alloc(u8, token_list.items.len * @sizeOf(u32)) catch continue;
                 defer self.allocator.free(le_tok_bytes);
                 for (token_list.items, 0..) |tok, i| {
                     std.mem.writeInt(u32, le_tok_bytes[i * 4 ..][0..4], tok, .little);
