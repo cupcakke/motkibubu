@@ -1520,7 +1520,7 @@ pub const DistributedTrainerFuthark = struct {
                     continue;
                 };
 
-                const pattern_bytes = le_tok_bytes[0..pattern_location.pattern_length];
+                const pattern_bytes = le_tok_bytes[0..pattern_location.length];
                 self.fnds_manager.addPatternToIndex(index_id, pattern_bytes, pattern_location) catch |err| {
                     std.debug.print("[Rank {d}] WARN: fnds addPatternToIndex failed: {}\n", .{ self.coordinator.rank, err });
                     continue;
