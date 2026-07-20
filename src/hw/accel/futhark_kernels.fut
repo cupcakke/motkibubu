@@ -875,6 +875,51 @@ entry rgpu_rel_xor (re1: f32) (im1: f32) (re2: f32) (im2: f32): (f32, f32) =
   let result = rgpu_relational_xor {re=re1, im=im1} {re=re2, im=im2}
   in (result.re, result.im)
 
+let rsf_backward_full [n][half] (input: [n][half*2]f16) (grad_output: [n][half*2]f16)
+  (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
+  (clip_min: f16) (clip_max: f16)
+  : ([half][half+1]f16, [half][half+1]f16, [n][half*2]f16) =
+  let d = half * 2
+  let zero_mat_ws = replicate half (replicate (half+1) (f16.i32 0))
+  let zero_mat_wt = replicate half (replicate (half+1) (f16.i32 0))
+  let zero_g_in = replicate n (replicate d (f16.i32 0))
+  let (acc_ws, acc_wt, acc_g_in) =
+    loop (acc_ws, acc_wt, acc_g_in) = (zero_mat_ws, zero_mat_wt, zero_g_in) for i < n do
+      let row = input[i]
+      let g_row = grad_output[i]
+      let x1 = row[0:half] :> [half]f16
+      let x2 = row[half:d] :> [half]f16
+      let pre_scale = map (\j ->
+        weights_s[j][half] f16.+ f16.sum (map2 (\w x -> w f16.* x) (weights_s[j][0:half] :> [half]f16) x2)
+      ) (iota half)
+      let scale = map (\ps ->
+        let clipped = f16.max clip_min (f16.min clip_max ps)
+        in f16.exp clipped
+      ) pre_scale
+      let y1 = map2 (\a b -> a f16.* b) x1 scale
+      let dy1 = g_row[0:half] :> [half]f16
+      let dy2 = g_row[half:d] :> [half]f16
+      let dy1_total = map2 (\dy1_j j ->
+        dy1_j f16.+ f16.sum (map (\k -> weights_t[k][j] f16.* dy2[k]) (iota half))
+      ) dy1 (iota half)
+      let ds = map2 (\j ps ->
+        let in_range = ps f16.>= clip_min && ps f16.<= clip_max
+        in if in_range then dy1_total[j] f16.* y1[j] else (f16.i32 0)
+      ) (iota half) pre_scale
+      let grad_wt_tok = map (\j -> map (\k -> if k < half then dy2[j] f16.* y1[k] else dy2[j]) (iota (half+1))) (iota half)
+      let grad_ws_tok = map (\j -> map (\k -> if k < half then ds[j] f16.* x2[k] else ds[j]) (iota (half+1))) (iota half)
+      let dx1 = map2 (\g s -> g f16.* s) dy1_total scale
+      let dx2_from_ds = map (\k ->
+        f16.sum (map (\j -> ds[j] f16.* weights_s[j][k]) (iota half))
+      ) (iota half)
+      let dx2 = map2 (\a b -> a f16.+ b) dy2 dx2_from_ds
+      let grad_in_row = dx1 ++ dx2 :> [half*2]f16
+      let new_acc_ws = map2 (map2 (\a b -> a f16.+ b)) acc_ws grad_ws_tok
+      let new_acc_wt = map2 (map2 (\a b -> a f16.+ b)) acc_wt grad_wt_tok
+      let new_acc_g_in = acc_g_in with [i] = grad_in_row
+      in (new_acc_ws, new_acc_wt, new_acc_g_in)
+  in (acc_ws, acc_wt, acc_g_in)
+
 entry dummy_f16_1d [n] (x: [n]f16) : [n]f16 = x
 entry dummy_f16_2d [n][m] (x: [n][m]f16) : [n][m]f16 = x
 entry dummy_f16_3d [n][m][k] (x: [n][m][k]f16) : [n][m][k]f16 = x

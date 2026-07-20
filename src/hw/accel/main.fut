@@ -102,42 +102,45 @@ entry rsf_backward_full [n][half] (input: [n][half*2]f16) (grad_output: [n][half
   (clip_min: f16) (clip_max: f16)
   : ([half][half+1]f16, [half][half+1]f16, [n][half*2]f16) =
   let d = half * 2
-  let per_token = map2 (\row g_row ->
-    let x1 = row[0:half] :> [half]f16
-    let x2 = row[half:d] :> [half]f16
-    let pre_scale = map (\j ->
-      weights_s[j][half] f16.+ f16.sum (map2 (\w x -> w f16.* x) (weights_s[j][0:half] :> [half]f16) x2)
-    ) (iota half)
-    let scale = map (\ps ->
-      let clipped = f16.max clip_min (f16.min clip_max ps)
-      in f16.exp clipped
-    ) pre_scale
-    let y1 = map2 (\a b -> a f16.* b) x1 scale
-    let dy1 = g_row[0:half] :> [half]f16
-    let dy2 = g_row[half:d] :> [half]f16
-    let dy1_total = map2 (\dy1_j j ->
-      dy1_j f16.+ f16.sum (map (\k -> weights_t[k][j] f16.* dy2[k]) (iota half))
-    ) dy1 (iota half)
-    let ds = map2 (\j ps ->
-      let in_range = ps f16.>= clip_min && ps f16.<= clip_max
-      in if in_range then dy1_total[j] f16.* y1[j] else (f16.i32 0)
-    ) (iota half) pre_scale
-    let grad_wt_tok = map (\j -> map (\k -> if k < half then dy2[j] f16.* y1[k] else dy2[j]) (iota (half+1))) (iota half)
-    let grad_ws_tok = map (\j -> map (\k -> if k < half then ds[j] f16.* x2[k] else ds[j]) (iota (half+1))) (iota half)
-    let dx1 = map2 (\g s -> g f16.* s) dy1_total scale
-    let dx2_from_ds = map (\k ->
-      f16.sum (map (\j -> ds[j] f16.* weights_s[j][k]) (iota half))
-    ) (iota half)
-    let dx2 = map2 (\a b -> a f16.+ b) dy2 dx2_from_ds
-    let grad_in_row = dx1 ++ dx2 :> [half*2]f16
-    in (grad_ws_tok, grad_wt_tok, grad_in_row)
-  ) input grad_output
-  let gw_s_list = map (\(gw_s, _, _) -> gw_s) per_token
-  let gw_t_list = map (\(_, gw_t, _) -> gw_t) per_token
-  let g_in_rows = map (\(_, _, g_in) -> g_in) per_token
-  let gs_total = reduce (map2 (map2 (f16.+))) (replicate half (replicate (half+1) (f16.i32 0))) gw_s_list
-  let gt_total = reduce (map2 (map2 (f16.+))) (replicate half (replicate (half+1) (f16.i32 0))) gw_t_list
-  in (gs_total, gt_total, g_in_rows)
+  let zero_mat_ws = replicate half (replicate (half+1) (f16.i32 0))
+  let zero_mat_wt = replicate half (replicate (half+1) (f16.i32 0))
+  let zero_g_in = replicate n (replicate d (f16.i32 0))
+  let (acc_ws, acc_wt, acc_g_in) =
+    loop (acc_ws, acc_wt, acc_g_in) = (zero_mat_ws, zero_mat_wt, zero_g_in) for i < n do
+      let row = input[i]
+      let g_row = grad_output[i]
+      let x1 = row[0:half] :> [half]f16
+      let x2 = row[half:d] :> [half]f16
+      let pre_scale = map (\j ->
+        weights_s[j][half] f16.+ f16.sum (map2 (\w x -> w f16.* x) (weights_s[j][0:half] :> [half]f16) x2)
+      ) (iota half)
+      let scale = map (\ps ->
+        let clipped = f16.max clip_min (f16.min clip_max ps)
+        in f16.exp clipped
+      ) pre_scale
+      let y1 = map2 (\a b -> a f16.* b) x1 scale
+      let dy1 = g_row[0:half] :> [half]f16
+      let dy2 = g_row[half:d] :> [half]f16
+      let dy1_total = map2 (\dy1_j j ->
+        dy1_j f16.+ f16.sum (map (\k -> weights_t[k][j] f16.* dy2[k]) (iota half))
+      ) dy1 (iota half)
+      let ds = map2 (\j ps ->
+        let in_range = ps f16.>= clip_min && ps f16.<= clip_max
+        in if in_range then dy1_total[j] f16.* y1[j] else (f16.i32 0)
+      ) (iota half) pre_scale
+      let grad_wt_tok = map (\j -> map (\k -> if k < half then dy2[j] f16.* y1[k] else dy2[j]) (iota (half+1))) (iota half)
+      let grad_ws_tok = map (\j -> map (\k -> if k < half then ds[j] f16.* x2[k] else ds[j]) (iota (half+1))) (iota half)
+      let dx1 = map2 (\g s -> g f16.* s) dy1_total scale
+      let dx2_from_ds = map (\k ->
+        f16.sum (map (\j -> ds[j] f16.* weights_s[j][k]) (iota half))
+      ) (iota half)
+      let dx2 = map2 (\a b -> a f16.+ b) dy2 dx2_from_ds
+      let grad_in_row = dx1 ++ dx2 :> [half*2]f16
+      let new_acc_ws = map2 (map2 (\a b -> a f16.+ b)) acc_ws grad_ws_tok
+      let new_acc_wt = map2 (map2 (\a b -> a f16.+ b)) acc_wt grad_wt_tok
+      let new_acc_g_in = acc_g_in with [i] = grad_in_row
+      in (new_acc_ws, new_acc_wt, new_acc_g_in)
+  in (acc_ws, acc_wt, acc_g_in)
 
 let rsf_inverse_flow [half] (y: [half*2]f16)
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
@@ -174,15 +177,17 @@ entry batch_gradients_full [batch_size][seq_len][half]
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
   (clip_min: f16) (clip_max: f16)
   : ([half][half+1]f16, [half][half+1]f16, *[batch_size][seq_len][half*2]f16) =
-  let results = map2 (\inp g_out ->
-    rsf_backward_full inp g_out weights_s weights_t clip_min clip_max
-  ) inputs grad_outputs
-  let gs_list = map (\(gs, _, _) -> gs) results
-  let gt_list = map (\(_, gt, _) -> gt) results
-  let gin_list = map (\(_, _, gin) -> gin) results
-  let gs_total = reduce (map2 (map2 (f16.+))) (replicate half (replicate (half+1) (f16.i32 0))) gs_list
-  let gt_total = reduce (map2 (map2 (f16.+))) (replicate half (replicate (half+1) (f16.i32 0))) gt_list
-  in (copy gs_total, copy gt_total, copy gin_list)
+  let zero_mat_ws = replicate half (replicate (half+1) (f16.i32 0))
+  let zero_mat_wt = replicate half (replicate (half+1) (f16.i32 0))
+  let zero_gin = replicate batch_size (replicate seq_len (replicate (half*2) (f16.i32 0)))
+  let (final_ws, final_wt, final_gin) =
+    loop (acc_ws, acc_wt, acc_gin) = (zero_mat_ws, zero_mat_wt, zero_gin) for b < batch_size do
+      let (gs, gt, gin_b) = rsf_backward_full inputs[b] grad_outputs[b] weights_s weights_t clip_min clip_max
+      let new_acc_ws = map2 (map2 (\a x -> a f16.+ x)) acc_ws gs
+      let new_acc_wt = map2 (map2 (\a x -> a f16.+ x)) acc_wt gt
+      let new_acc_gin = acc_gin with [b] = gin_b
+      in (new_acc_ws, new_acc_wt, new_acc_gin)
+  in (copy final_ws, copy final_wt, copy final_gin)
 
 entry compute_initial_grad_l2 [batch_size][seq_len][d]
   (outputs: [batch_size][seq_len][d]f16) (targets: [batch_size][seq_len][d]f16)

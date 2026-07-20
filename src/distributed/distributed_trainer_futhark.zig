@@ -2643,17 +2643,41 @@ pub const DistributedTrainerFuthark = struct {
             freeFuthark3D(futhark_context, gradient);
             gradient = null;
 
+            var grad_ws: ?*futhark.struct_futhark_f16_2d = null;
+            var grad_wt: ?*futhark.struct_futhark_f16_2d = null;
+            errdefer {
+                if (grad_ws) |g| _ = futhark.futhark_free_f16_2d(futhark_context, g);
+                if (grad_wt) |g| _ = futhark.futhark_free_f16_2d(futhark_context, g);
+            }
             var gradient_input: ?*futhark.struct_futhark_f16_3d = null;
+            const proj_rc_0 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_0(
+                futhark_context,
+                &grad_ws,
+                gradient_tuple,
+            );
+            const proj_rc_1 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_1(
+                futhark_context,
+                &grad_wt,
+                gradient_tuple,
+            );
             const projection_result = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_2(
                 futhark_context,
                 &gradient_input,
                 gradient_tuple,
             );
             _ = futhark.futhark_free_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16(futhark_context, gradient_tuple);
-            if (projection_result != 0 or gradient_input == null) {
+            if (proj_rc_0 != 0 or grad_ws == null or proj_rc_1 != 0 or grad_wt == null or projection_result != 0 or gradient_input == null) {
+                if (grad_ws) |g| _ = futhark.futhark_free_f16_2d(futhark_context, g);
+                grad_ws = null;
+                if (grad_wt) |g| _ = futhark.futhark_free_f16_2d(futhark_context, g);
+                grad_wt = null;
                 if (gradient_input) |value| freeFuthark3D(futhark_context, value);
                 return TrainerError.FutharkProjectionFailed;
             }
+            _ = futhark.futhark_free_f16_2d(futhark_context, grad_ws);
+            grad_ws = null;
+            _ = futhark.futhark_free_f16_2d(futhark_context, grad_wt);
+            grad_wt = null;
             gradient = gradient_input;
         }
         try self.accelerator.sync();
