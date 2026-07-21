@@ -176,17 +176,15 @@ entry batch_gradients_full [batch_size][seq_len][half]
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
   (clip_min: f16) (clip_max: f16)
   : ([half][half+1]f16, [half][half+1]f16, *[batch_size][seq_len][half*2]f16) =
-  let zero_mat_ws = replicate half (replicate (half+1) (f16.i32 0))
-  let zero_mat_wt = replicate half (replicate (half+1) (f16.i32 0))
-  let zero_gin = replicate batch_size (replicate seq_len (replicate (half*2) (f16.i32 0)))
-  let (final_ws, final_wt, final_gin) =
-    loop (acc_ws, acc_wt, acc_gin) = (zero_mat_ws, zero_mat_wt, zero_gin) for b < batch_size do
-      let (gs, gt, gin_b) = rsf_backward_full inputs[b] grad_outputs[b] weights_s weights_t clip_min clip_max
-      let new_acc_ws = map2 (map2 (\a x -> a f16.+ x)) acc_ws gs
-      let new_acc_wt = map2 (map2 (\a x -> a f16.+ x)) acc_wt gt
-      let new_acc_gin = acc_gin with [b] = gin_b
-      in (new_acc_ws, new_acc_wt, new_acc_gin)
-  in (copy final_ws, copy final_wt, copy final_gin)
+  let results = map2 (\inp g_out ->
+    rsf_backward_full inp g_out weights_s weights_t clip_min clip_max
+  ) inputs grad_outputs
+  let gs_list = map (\(gs, _, _) -> gs) results
+  let gt_list = map (\(_, gt, _) -> gt) results
+  let gin_list = map (\(_, _, gin) -> gin) results
+  let gs_total = reduce (map2 (map2 (f16.+))) (replicate half (replicate (half+1) (f16.i32 0))) gs_list
+  let gt_total = reduce (map2 (map2 (f16.+))) (replicate half (replicate (half+1) (f16.i32 0))) gt_list
+  in (copy gs_total, copy gt_total, copy gin_list)
 
 entry compute_initial_grad_l2 [batch_size][seq_len][d]
   (outputs: [batch_size][seq_len][d]f16) (targets: [batch_size][seq_len][d]f16)
