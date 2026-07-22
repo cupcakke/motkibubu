@@ -1,0 +1,49 @@
+>>> futhark cuda --library /workspace/jaide/src/hw/accel/main.fut -o /workspace/jaide/src/hw/accel/main_gpu  (cwd=/workspace/jaide)
+Jul 22 at 06:29:58.956
+Error at /workspace/jaide/src/hw/accel/main.fut:283:1-307:36:
+Jul 22 at 06:29:58.957
+A unique-typed component of the return value is aliased to some other component.
+Jul 22 at 06:29:58.957
+
+Jul 22 at 06:29:58.957
+For more information, see:
+Jul 22 at 06:29:58.958
+  https://futhark.readthedocs.io/en/latest/error-index.html#unique-return-aliased
+Jul 22 at 06:29:58.958
+
+Jul 22 at 06:29:58.959
+Warning at /workspace/jaide/src/hw/accel/main.fut:291:15-17:
+Jul 22 at 06:29:58.959
+Unused name "va".
+Jul 22 at 06:29:58.960
+If you find this error message confusing, uninformative, or wrong, please open an issue:
+Jul 22 at 06:29:58.961
+  https://github.com/diku-dk/futhark/issues
+Jul 22 at 06:29:58.975
+[bench] <<< exit=2  dt=0.29s
+Jul 22 at 06:29:58.976
+Traceback (most recent call last):
+Jul 22 at 06:29:58.977
+  File "/pkg/modal/_runtime/container_io_manager.py", line 915, in handle_input_exception
+    yield
+Jul 22 at 06:29:58.977
+  File "/pkg/modal/_container_entrypoint.py", line 189, in run_input_sync
+    values = io_context.call_function_sync()
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Jul 22 at 06:29:58.977
+  File "/pkg/modal/_runtime/container_io_manager.py", line 218, in call_function_sync
+    expected_value_or_values = self.finalized_function.callable(*args, **kwargs)
+                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Jul 22 at 06:29:58.977
+  File "/root/modal_status_bench.py", line 275, in prepare_cpu
+    _run_futhark_kernels(project_dir, env)
+Jul 22 at 06:29:58.977
+  File "/root/modal_status_bench.py", line 231, in _run_futhark_kernels
+    _run(
+Jul 22 at 06:29:58.977
+  File "/root/modal_status_bench.py", line 155, in _run
+    raise SystemExit(f"command failed rc={proc.returncode}: {' '.join(cmd)}")
+Jul 22 at 06:29:58.977
+SystemExit: command failed rc=2: futhark cuda --library /workspace/jaide/src/hw/accel/main.fut -o /workspace/jaide/src/hw/accel/main_gpu
+Jul 22 at 06:29:59.076
+Stopping app - uncaught exception raised in remote container: SystemExit('command failed rc=2: futhark cuda --library /workspace/jaide/src/hw/accel/main.fut -o /workspace/jaide/src/hw/accel/main_gpu').

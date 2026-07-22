@@ -286,11 +286,10 @@ entry embedding_spectral_normalize [vocab_size][dim]
   (v: *[dim]f32)
   (power_iters: i64) : (*[vocab_size][dim]f16, *[vocab_size]f32, *[dim]f32) =
   let wf32 : [vocab_size][dim]f32 = map (map f32.f16) weight
-  let wf32_T : [dim][vocab_size]f32 = transpose wf32
   let (final_u, final_v) =
-    loop (ua, va) = (u, v) for k < power_iters do
-      let _ = k
-      let raw_v = map (\col -> f32.sum (map2 (*) col ua)) wf32_T
+    loop (ua, va) = (u, v) for _ < power_iters do
+      let _ = va
+      let raw_v = map (\j -> f32.sum (map (\i -> wf32[i][j] * ua[i]) (iota vocab_size))) (iota dim)
       let v_norm = f32.sqrt (f32.sum (map (\x -> x * x) raw_v))
       let v_safe = if v_norm < 1e-12f32 then 1.0f32 else v_norm
       let nv = map (/ v_safe) raw_v
@@ -298,10 +297,11 @@ entry embedding_spectral_normalize [vocab_size][dim]
       let u_norm = f32.sqrt (f32.sum (map (\x -> x * x) raw_u))
       let u_safe = if u_norm < 1e-12f32 then 1.0f32 else u_norm
       let nu = map (/ u_safe) raw_u
-      in (nu, nv)
+      let nv_ret = copy nv
+      in (nu, nv_ret)
   let sigma = f32.sum (map2 (\ui row -> ui * f32.sum (map2 (*) row final_v)) final_u wf32)
   let out_weight =
     if sigma > 1.0f32
     then map (map (\w -> f16.f32 (w / sigma))) wf32
     else map (map f16.f32) wf32
-  in (out_weight, final_u, final_v)
+  in (out_weight, copy final_u, copy final_v)
