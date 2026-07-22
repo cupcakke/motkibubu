@@ -1168,14 +1168,10 @@ pub fn main() !void {
         }
 
         if (sample_hashes.items.len > 0) {
-            var futhark_ctx = accel_interface.FutharkContext.init() catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer futhark_ctx.deinit();
+            const graph_ctx = &trainer.accelerator.ctx;
 
             var gpu_result = accel_interface.batchEncodeGraph(
-                &futhark_ctx,
+                graph_ctx,
                 sample_hashes.items,
                 0,
                 allocator,
@@ -1183,45 +1179,45 @@ pub fn main() !void {
                 graph_stage_error = err;
                 break :graph_construction;
             };
-            defer gpu_result.free(&futhark_ctx);
+            defer gpu_result.free(graph_ctx);
 
-            const node_hashes = gpu_result.hashes.valuesSlice(&futhark_ctx, allocator) catch |err| {
+            const node_hashes = gpu_result.hashes.valuesSlice(graph_ctx, allocator) catch |err| {
                 graph_stage_error = err;
                 break :graph_construction;
             };
             defer allocator.free(node_hashes);
 
-            const re_a_vals = gpu_result.re_a.valuesSlice(&futhark_ctx, allocator) catch |err| {
+            const re_a_vals = gpu_result.re_a.valuesSlice(graph_ctx, allocator) catch |err| {
                 graph_stage_error = err;
                 break :graph_construction;
             };
             defer allocator.free(re_a_vals);
 
-            const im_a_vals = gpu_result.im_a.valuesSlice(&futhark_ctx, allocator) catch |err| {
+            const im_a_vals = gpu_result.im_a.valuesSlice(graph_ctx, allocator) catch |err| {
                 graph_stage_error = err;
                 break :graph_construction;
             };
             defer allocator.free(im_a_vals);
 
-            const re_b_vals = gpu_result.re_b.valuesSlice(&futhark_ctx, allocator) catch |err| {
+            const re_b_vals = gpu_result.re_b.valuesSlice(graph_ctx, allocator) catch |err| {
                 graph_stage_error = err;
                 break :graph_construction;
             };
             defer allocator.free(re_b_vals);
 
-            const im_b_vals = gpu_result.im_b.valuesSlice(&futhark_ctx, allocator) catch |err| {
+            const im_b_vals = gpu_result.im_b.valuesSlice(graph_ctx, allocator) catch |err| {
                 graph_stage_error = err;
                 break :graph_construction;
             };
             defer allocator.free(im_b_vals);
 
-            const edge_src_vals = gpu_result.edge_srcs.valuesSlice(&futhark_ctx, allocator) catch |err| {
+            const edge_src_vals = gpu_result.edge_srcs.valuesSlice(graph_ctx, allocator) catch |err| {
                 graph_stage_error = err;
                 break :graph_construction;
             };
             defer allocator.free(edge_src_vals);
 
-            const edge_tgt_vals = gpu_result.edge_tgts.valuesSlice(&futhark_ctx, allocator) catch |err| {
+            const edge_tgt_vals = gpu_result.edge_tgts.valuesSlice(graph_ctx, allocator) catch |err| {
                 graph_stage_error = err;
                 break :graph_construction;
             };
