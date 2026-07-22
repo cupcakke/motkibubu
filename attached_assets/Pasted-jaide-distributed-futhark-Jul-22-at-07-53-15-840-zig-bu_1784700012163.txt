@@ -1,0 +1,65 @@
+jaide-distributed-futhark
+Jul 22 at 07:53:15.840
+   +- zig build-exe jaide-distributed-futhark ReleaseSafe native 4 errors
+Jul 22 at 07:53:15.840
+error: ld.lld: undefined symbol: futhark_project_opaque_tup3_spectral_0
+Jul 22 at 07:53:15.841
+    note: referenced by accel_interface.zig:1465 (/workspace/jaide/src/hw/accel/accel_interface.zig:1465)
+Jul 22 at 07:53:15.845
+    note:               /workspace/jaide/.zig-cache/o/3c3a04ee8bcba939ecd0971ca47d5e8e/jaide-distributed-futhark.o:(distributed.distributed_trainer_futhark.DistributedTrainerFuthark.applyEmbeddingSpectralNormalization)
+Jul 22 at 07:53:15.847
+error: ld.lld: undefined symbol: futhark_project_opaque_tup3_spectral_1
+Jul 22 at 07:53:15.850
+    note: referenced by accel_interface.zig:1466 (/workspace/jaide/src/hw/accel/accel_interface.zig:1466)
+Jul 22 at 07:53:15.854
+    note:               /workspace/jaide/.zig-cache/o/3c3a04ee8bcba939ecd0971ca47d5e8e/jaide-distributed-futhark.o:(distributed.distributed_trainer_futhark.DistributedTrainerFuthark.applyEmbeddingSpectralNormalization)
+Jul 22 at 07:53:15.855
+error: ld.lld: undefined symbol: futhark_project_opaque_tup3_spectral_2
+Jul 22 at 07:53:15.856
+    note: referenced by accel_interface.zig:1467 (/workspace/jaide/src/hw/accel/accel_interface.zig:1467)
+Jul 22 at 07:53:15.859
+    note:               /workspace/jaide/.zig-cache/o/3c3a04ee8bcba939ecd0971ca47d5e8e/jaide-distributed-futhark.o:(distributed.distributed_trainer_futhark.DistributedTrainerFuthark.applyEmbeddingSpectralNormalization)
+Jul 22 at 07:53:15.861
+error: ld.lld: undefined symbol: futhark_free_opaque_tup3_spectral
+Jul 22 at 07:53:15.862
+    note: referenced by accel_interface.zig:1468 (/workspace/jaide/src/hw/accel/accel_interface.zig:1468)
+Jul 22 at 07:53:15.863
+    note:               /workspace/jaide/.zig-cache/o/3c3a04ee8bcba939ecd0971ca47d5e8e/jaide-distributed-futhark.o:(distributed.distributed_trainer_futhark.DistributedTrainerFuthark.applyEmbeddingSpectralNormalization)
+Jul 22 at 07:53:15.864
+error: the following command failed with 4 compilation errors:
+Jul 22 at 07:53:15.869
+/opt/zig-x86_64-linux-0.14.1/zig build-exe -cflags -O2 -- /workspace/jaide/src/hw/accel/main_gpu.c -lcuda -lcudart -lnvrtc -lnccl -OReleaseSafe -I /workspace/jaide/src/hw/accel -I /usr/local/cuda/include -L /usr/local/cuda/lib64 -L /usr/local/cuda/lib64/stubs --dep build_options --dep core_relational -Mroot=/workspace/jaide/src/main_distributed_futhark.zig -Mbuild_options=/workspace/jaide/.zig-cache/c/3a050205998bda878963bc839159285b/options.zig -OReleaseSafe -Mcore_relational=/workspace/jaide/src/core_relational/mod.zig -lc --cache-dir /workspace/jaide/.zig-cache --global-cache-dir /root/.cache/zig --name jaide-distributed-futhark --zig-lib-dir /opt/zig-x86_64-linux-0.14.1/lib/ --listen=- 
+Jul 22 at 07:53:15.869
+Build Summary: 16/19 steps succeeded; 1 failed
+Jul 22 at 07:53:15.869
+install transitive failure
+Jul 22 at 07:53:15.870
++- install jaide-distributed-futhark transitive failure
+Jul 22 at 07:53:15.870
+   +- zig build-exe jaide-distributed-futhark ReleaseSafe native 4 errors
+Jul 22 at 07:53:15.870
+error: the following build command failed with exit code 1:
+Jul 22 at 07:53:15.872
+/workspace/jaide/.zig-cache/o/34043d298b879bbe1c6313c9e747a32a/build /opt/zig-x86_64-linux-0.14.1/zig /opt/zig-x86_64-linux-0.14.1/lib /workspace/jaide /workspace/jaide/.zig-cache /root/.cache/zig --seed 0x953e7857 -Z8d03e717c3ddf0be -Dgpu=true -Doptimize=ReleaseSafe
+Jul 22 at 07:53:15.872
+[bench] <<< exit=1  dt=156.28s
+Jul 22 at 07:53:15.875
+[bench] report written: /reports/run_1784699422/phase_b_gpu_build.log
+Jul 22 at 07:53:15.876
+[bench] WARN: distributed binary NOT built at /workspace/jaide/zig-out/bin/jaide-distributed-futhark
+Jul 22 at 07:53:15.896
+[bench] ======================================================================
+Jul 22 at 07:53:15.896
+[bench] PHASE C-prep: dataset download (50000 samples)
+Jul 22 at 07:53:15.896
+[bench] ======================================================================
+Jul 22 at 07:53:17.977
+[bench] dataset already present: /data/dataset/finephrase_bench.jsonl (1000 lines, 4886314 bytes)
+Jul 22 at 07:53:19.126
+[bench] ======================================================================
+Jul 22 at 07:53:19.126
+[bench] CPU PREPARE PHASE DONE
+Jul 22 at 07:53:19.126
+[bench] ======================================================================
+Jul 22 at 07:53:19.178
+Stopping app - local entrypoint completed.

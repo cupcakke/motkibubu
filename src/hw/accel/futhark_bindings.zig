@@ -53,7 +53,8 @@ pub const struct_futhark_u64_1d = opaque {};
 pub const struct_futhark_i64_1d = opaque {};
 pub const struct_futhark_opaque_tup5_training_step = opaque {};
 pub const struct_futhark_opaque_tup3_grad_full = opaque {};
-pub const struct_futhark_opaque_tup3_spectral = opaque {};
+pub const struct_futhark_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32 = opaque {};
+pub const struct_futhark_opaque_tup3_spectral = struct_futhark_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32;
 
 pub extern "c" fn futhark_context_config_new() ?*struct_futhark_context_config;
 pub extern "c" fn futhark_context_config_free(cfg: ?*struct_futhark_context_config) void;
@@ -330,32 +331,63 @@ pub extern "c" fn futhark_project_opaque_tup2_arr2d_f16_arr2d_f16_1(
 
 pub extern "c" fn futhark_entry_embedding_spectral_normalize(
     ctx: ?*struct_futhark_context,
-    out: ?*?*struct_futhark_opaque_tup3_spectral,
+    out: ?*?*struct_futhark_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32,
     weight: ?*const struct_futhark_f16_2d,
     u: ?*const struct_futhark_f32_1d,
     v: ?*const struct_futhark_f32_1d,
     power_iters: i64,
 ) c_int;
 
-pub extern "c" fn futhark_free_opaque_tup3_spectral(
+pub extern "c" fn futhark_free_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32(
     ctx: ?*struct_futhark_context,
-    obj: ?*struct_futhark_opaque_tup3_spectral,
+    obj: ?*struct_futhark_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32,
 ) c_int;
 
-pub extern "c" fn futhark_project_opaque_tup3_spectral_0(
+pub extern "c" fn futhark_project_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32_0(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f16_2d,
+    obj: ?*const struct_futhark_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32_1(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_1d,
+    obj: ?*const struct_futhark_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32,
+) c_int;
+
+pub extern "c" fn futhark_project_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32_2(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f32_1d,
+    obj: ?*const struct_futhark_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32,
+) c_int;
+
+pub inline fn futhark_free_opaque_tup3_spectral(
+    ctx: ?*struct_futhark_context,
+    obj: ?*struct_futhark_opaque_tup3_spectral,
+) c_int {
+    return futhark_free_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32(ctx, obj);
+}
+
+pub inline fn futhark_project_opaque_tup3_spectral_0(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_f16_2d,
     obj: ?*const struct_futhark_opaque_tup3_spectral,
-) c_int;
+) c_int {
+    return futhark_project_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32_0(ctx, out, obj);
+}
 
-pub extern "c" fn futhark_project_opaque_tup3_spectral_1(
+pub inline fn futhark_project_opaque_tup3_spectral_1(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_f32_1d,
     obj: ?*const struct_futhark_opaque_tup3_spectral,
-) c_int;
+) c_int {
+    return futhark_project_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32_1(ctx, out, obj);
+}
 
-pub extern "c" fn futhark_project_opaque_tup3_spectral_2(
+pub inline fn futhark_project_opaque_tup3_spectral_2(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_f32_1d,
     obj: ?*const struct_futhark_opaque_tup3_spectral,
-) c_int;
+) c_int {
+    return futhark_project_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32_2(ctx, out, obj);
+}
