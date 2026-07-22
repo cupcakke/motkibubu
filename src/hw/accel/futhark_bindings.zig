@@ -433,3 +433,16 @@ pub inline fn futhark_project_opaque_tup3_spectral_2(
 ) c_int {
     return futhark_project_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32_2(ctx, out, obj);
 }
+
+pub extern "c" fn futhark_entry_graph_batch_encode(
+    ctx: ?*struct_futhark_context,
+    out_hashes: ?*?*struct_futhark_u64_1d,
+    out_re_a: ?*?*struct_futhark_f32_1d,
+    out_im_a: ?*?*struct_futhark_f32_1d,
+    out_re_b: ?*?*struct_futhark_f32_1d,
+    out_im_b: ?*?*struct_futhark_f32_1d,
+    out_edge_srcs: ?*?*struct_futhark_i64_1d,
+    out_edge_tgts: ?*?*struct_futhark_i64_1d,
+    data_hashes: ?*struct_futhark_u64_1d,
+    seed: u64,
+) c_int;

@@ -8,6 +8,7 @@ const MGT = @import("tokenizer/mgt.zig").MGT;
 const nccl = @import("distributed/nccl_bindings.zig");
 const modal_gpu = @import("distributed/modal_gpu.zig");
 const core_relational = @import("core_relational/mod.zig");
+const accel_interface = @import("hw/accel/accel_interface.zig");
 
 fn extractDatasetText(allocator: std.mem.Allocator, line: []const u8) !?[]const u8 {
     const parsed = std.json.parseFromSlice(
@@ -78,6 +79,15 @@ fn appendDatasetRange(
     }
 
     return appended;
+}
+
+fn fnv1aHashBytes(data: []const u8) u64 {
+    var hash: u64 = 14695981039346656037;
+    for (data) |byte| {
+        hash ^= @as(u64, byte);
+        hash *%= 1099511628211;
+    }
+    return hash;
 }
 
 fn loadDataset(
@@ -1140,27 +1150,100 @@ pub fn main() !void {
     graph_construction: {
         if (coordinator.isRoot()) {
             std.debug.print(
-                "[Rank {d}] Knowledge graph construction: encoding {d} samples (CPU)...\n",
+                "[Rank {d}] Knowledge graph construction: encoding {d} samples (GPU)...\n",
                 .{ rank, samples.len },
             );
         }
 
-        var encoded: usize = 0;
+        var sample_hashes = std.ArrayList(u64).init(allocator);
+        defer sample_hashes.deinit();
+
         for (samples) |text| {
             if (text.len == 0) continue;
+            const h = fnv1aHashBytes(std.mem.sliceAsBytes(text));
+            sample_hashes.append(h) catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+        }
 
-            _ = trainer.nsir_graph.encodeInformation(
-                std.mem.sliceAsBytes(text),
+        if (sample_hashes.items.len > 0) {
+            var futhark_ctx = accel_interface.FutharkContext.init() catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+            defer futhark_ctx.deinit();
+
+            var gpu_result = accel_interface.batchEncodeGraph(
+                &futhark_ctx,
+                sample_hashes.items,
+                0,
+                allocator,
+            ) catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+            defer gpu_result.free(&futhark_ctx);
+
+            const node_hashes = gpu_result.hashes.valuesSlice(&futhark_ctx, allocator) catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+            defer allocator.free(node_hashes);
+
+            const re_a_vals = gpu_result.re_a.valuesSlice(&futhark_ctx, allocator) catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+            defer allocator.free(re_a_vals);
+
+            const im_a_vals = gpu_result.im_a.valuesSlice(&futhark_ctx, allocator) catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+            defer allocator.free(im_a_vals);
+
+            const re_b_vals = gpu_result.re_b.valuesSlice(&futhark_ctx, allocator) catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+            defer allocator.free(re_b_vals);
+
+            const im_b_vals = gpu_result.im_b.valuesSlice(&futhark_ctx, allocator) catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+            defer allocator.free(im_b_vals);
+
+            const edge_src_vals = gpu_result.edge_srcs.valuesSlice(&futhark_ctx, allocator) catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+            defer allocator.free(edge_src_vals);
+
+            const edge_tgt_vals = gpu_result.edge_tgts.valuesSlice(&futhark_ctx, allocator) catch |err| {
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+            defer allocator.free(edge_tgt_vals);
+
+            trainer.nsir_graph.bulkImportFromGPU(
+                node_hashes,
+                re_a_vals,
+                im_a_vals,
+                re_b_vals,
+                im_b_vals,
+                edge_src_vals,
+                edge_tgt_vals,
             ) catch |err| {
                 graph_stage_error = err;
                 break :graph_construction;
             };
 
-            encoded += 1;
-            if (coordinator.isRoot() and encoded % 5000 == 0) {
+            if (coordinator.isRoot()) {
                 std.debug.print(
-                    "[Rank {d}] Knowledge graph: {d}/{d} samples encoded\n",
-                    .{ rank, encoded, samples.len },
+                    "[Rank {d}] Knowledge graph: {d} nodes encoded via GPU\n",
+                    .{ rank, node_hashes.len },
                 );
             }
         }

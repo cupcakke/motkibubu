@@ -1338,6 +1338,65 @@ pub const SelfSimilarRelationalGraph = struct {
         }
         return tensor;
     }
+
+    pub fn bulkImportFromGPU(
+        self: *SelfSimilarRelationalGraph,
+        hashes: []const u64,
+        re_a: []const f32,
+        im_a: []const f32,
+        re_b: []const f32,
+        im_b: []const f32,
+        edge_srcs: []const i64,
+        edge_tgts: []const i64,
+    ) !void {
+        if (hashes.len == 0) return;
+        if (re_a.len != hashes.len or im_a.len != hashes.len or
+            re_b.len != hashes.len or im_b.len != hashes.len)
+        {
+            return error.InvalidDimensions;
+        }
+        if (edge_srcs.len != edge_tgts.len) return error.InvalidDimensions;
+
+        var id_bufs = try self.allocator.alloc([16]u8, hashes.len);
+        defer self.allocator.free(id_bufs);
+
+        for (hashes, 0..) |hash, i| {
+            _ = try std.fmt.bufPrint(&id_bufs[i], "{x:0>16}", .{hash});
+        }
+
+        for (hashes, 0..) |_, i| {
+            var q = Qubit.init(
+                Complex(f64).init(@floatCast(re_a[i]), @floatCast(im_a[i])),
+                Complex(f64).init(@floatCast(re_b[i]), @floatCast(im_b[i])),
+            );
+            q.normalizeInPlace();
+            var node = try Node.init(self.allocator, &id_bufs[i], &id_bufs[i], q, 0.0);
+            try self.addNode(node);
+        }
+
+        for (edge_srcs, edge_tgts) |src_i64, tgt_i64| {
+            if (src_i64 < 0 or tgt_i64 < 0) continue;
+            const src_idx = @as(usize, @intCast(src_i64));
+            const tgt_idx = @as(usize, @intCast(tgt_i64));
+            if (src_idx >= hashes.len or tgt_idx >= hashes.len) continue;
+            if (src_idx == tgt_idx) continue;
+            const e = try Edge.init(
+                self.allocator,
+                &id_bufs[src_idx],
+                &id_bufs[tgt_idx],
+                .coherent,
+                0.5,
+                Complex(f64).init(0.0, 0.0),
+                0.0,
+            );
+            self.addEdge(&id_bufs[src_idx], &id_bufs[tgt_idx], e) catch |err| switch (err) {
+                error.SourceNodeNotFound, error.TargetNodeNotFound => {},
+                else => return err,
+            };
+        }
+
+        self.markTopologyDirty();
+    }
 };
 
 test "quantum gates basics" {

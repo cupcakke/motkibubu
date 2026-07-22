@@ -1,0 +1,18 @@
+Now I have all the information I need. Let me write all 5 files. I'll use Edit for targeted changes since these are large files and full rewrites would be impractical.
+
+Let me plan the exact edits:
+
+src/hw/accel/futhark_kernels.fut — Append two new functions at the very end (after line 927)
+src/hw/accel/futhark_bindings.zig — Append new extern declaration at the end (after line 435)
+src/hw/accel/accel_interface.zig — Append FutharkArray1DU64, GraphBatchEncodeResult, and batchEncodeGraph at the end (after line 1661)
+src/core_relational/nsir_core.zig — Add bulkImportFromGPU method to SelfSimilarRelationalGraph before the struct's closing brace at line 1341
+src/main_distributed_futhark.zig — Add the accel_interface import after line 10, insert the fnv1aHashBytes function after appendDatasetRange around line 81, and replace the graph_construction block
+Now I'm identifying the exact insertion points. For the Futhark file, I need to append after the scale_matrix_f16 entry function. For the Zig core file, the struct closes at line 1341, and the exportAdjacencyMatrix method ends just before that, so I'll insert the new method right before the closing brace. Writing the bulkImportFromGPU method...
+
+Now I'm mapping out the edits across all five files—the graph construction block in main_distributed_futhark.zig spans from line 1138 to around 1196, and for accel_interface.zig I need to append the new code after the final closing brace of the EmbeddingAccelerator struct at line 1661. I need to add the import for the accelerator interface at line 11, then implement the fnv1aHashBytes helper function, and finally replace the graph construction block that currently encodes information samples. I'm noticing that the futhark_free_u64_1d function returns void, which is consistent with the other free functions like futhark_free_i64_1d and futhark_free_f32_1d, so calling them in the errdefer should work fine. I also need to be careful about the return value from futhark_entry_graph_batch_encode — Zig might warn if I'm not using the result variable.
+
+There's a subtle point about how errdefer works in Zig: it captures the current scope and accesses variable values at the time it executes, so if I set out_ids = null after a successful free, the errdefer will see that null value when it runs.
+
+Now I'm ready to write the full implementation. In batchEncodeGraph, I'm checking if the pointer exists, then calling the Futhark function to set values, freeing the allocated memory, and nullifying the pointer to prevent double-free in the error handler. Since the futhark_values_u64_1d function already accepts an optional pointer in its extern declaration, I can pass out_ids directly without needing the null check wrapper — this simplifies the code while maintaining correctness.
+
+Now I'm ready to write out all the code, starting with the simpler files.

@@ -925,3 +925,31 @@ let rsf_backward_full [n][half] (input: [n][half*2]f16) (grad_output: [n][half*2
 
 entry scale_matrix_f16 [rows][columns] (values: *[rows][columns]f16) (scale_factor: f16) : *[rows][columns]f16 =
   map (map (\value -> value f16.* scale_factor)) values
+
+let graph_derive_qubit_states [n] (hashes: [n]u64) : ([n]f32, [n]f32, [n]f32, [n]f32) =
+  let pi = 3.14159265358979323846f32
+  let inv_m = 1f32 / 1000000f32
+  let raw_re_a = map (\h -> f32.cos (pi * f32.u64 (h % 1000000u64) * inv_m)) hashes
+  let raw_im_a = map (\h -> f32.sin (pi * f32.u64 ((h >> 20u64) % 1000000u64) * inv_m)) hashes
+  let raw_re_b = map (\h -> f32.cos (pi * 2f32 * f32.u64 ((h >> 40u64) % 1000000u64) * inv_m)) hashes
+  let raw_im_b = map (\h -> f32.sin (pi * 2f32 * f32.u64 ((h >> 32u64) % 1000000u64) * inv_m)) hashes
+  let norms = map4 (\ra ia rb ib ->
+    let s = ra * ra + ia * ia + rb * rb + ib * ib
+    in if s > 1e-30f32 then f32.sqrt s else 1f32
+  ) raw_re_a raw_im_a raw_re_b raw_im_b
+  in (map2 (/) raw_re_a norms, map2 (/) raw_im_a norms, map2 (/) raw_re_b norms, map2 (/) raw_im_b norms)
+
+entry graph_batch_encode [n] (data_hashes: [n]u64) (_seed: u64) : ([]u64, []f32, []f32, []f32, []f32, []i64, []i64) =
+  let (re_a, im_a, re_b, im_b) = graph_derive_qubit_states data_hashes
+  let ne = n * 3
+  let edge_srcs = tabulate ne (\flat_i ->
+    let node_i = flat_i / 3
+    let pred_k = flat_i % 3
+    in if node_i > pred_k then node_i else -1i64
+  )
+  let edge_tgts = tabulate ne (\flat_i ->
+    let node_i = flat_i / 3
+    let pred_k = flat_i % 3
+    in if node_i > pred_k then node_i - pred_k - 1 else -1i64
+  )
+  in (copy data_hashes, re_a, im_a, re_b, im_b, edge_srcs, edge_tgts)
