@@ -1432,7 +1432,7 @@ pub const EmbeddingAccelerator = struct {
     pub fn setGradFromFlat(self: *Self, data: []const f16) AccelError!void {
         if (!self.initialized) return AccelError.NullPointer;
         if (data.len != self.vocab_size * self.dim) return AccelError.InvalidDimensions;
-        var new_grad = try FutharkArray2DF16.newFromFlat(self.ctx, data, self.vocab_size, self.dim);
+        const new_grad = try FutharkArray2DF16.newFromFlat(self.ctx, data, self.vocab_size, self.dim);
         const old = self.grad_weight.arr;
         self.grad_weight.arr = new_grad.arr;
         self.grad_weight.rows = new_grad.rows;

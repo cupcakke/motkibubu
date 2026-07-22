@@ -2868,7 +2868,7 @@ pub const DistributedTrainerFuthark = struct {
         const ctx = &self.accelerator.ctx;
         var new_u = try accel.FutharkArray1DF32.newFromSlice(ctx, u_cpu);
         errdefer new_u.free(ctx);
-        var new_v = try accel.FutharkArray1DF32.newFromSlice(ctx, v_cpu);
+        const new_v = try accel.FutharkArray1DF32.newFromSlice(ctx, v_cpu);
 
         self.gpu_spectral_u = new_u;
         self.gpu_spectral_v = new_v;
@@ -2896,7 +2896,7 @@ pub const DistributedTrainerFuthark = struct {
             const inv_u_norm: f32 = @floatCast(1.0 / u_norm);
             for (u_vals) |*val| val.* *= inv_u_norm;
             const ctx = &self.accelerator.ctx;
-            var replaced_u = try accel.FutharkArray1DF32.newFromSlice(ctx, u_vals);
+            const replaced_u = try accel.FutharkArray1DF32.newFromSlice(ctx, u_vals);
             u_ptr.free(ctx);
             self.gpu_spectral_u = replaced_u;
         }
@@ -2916,7 +2916,7 @@ pub const DistributedTrainerFuthark = struct {
                 for (u_post) |*val| val.* *= inv_pn;
             }
             const ctx = &self.accelerator.ctx;
-            var replaced_u2 = try accel.FutharkArray1DF32.newFromSlice(ctx, u_post);
+            const replaced_u2 = try accel.FutharkArray1DF32.newFromSlice(ctx, u_post);
             u_ptr.free(ctx);
             self.gpu_spectral_u = replaced_u2;
         }

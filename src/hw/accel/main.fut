@@ -287,7 +287,8 @@ entry embedding_spectral_normalize [vocab_size][dim]
   (power_iters: i64) : (*[vocab_size][dim]f16, *[vocab_size]f32, *[dim]f32) =
   let wf32 : [vocab_size][dim]f32 = map (map f32.f16) weight
   let (final_u, final_v) =
-    loop (ua, va) = (u, v) for _ < power_iters do
+    loop (ua, va) = (u, v) for k < power_iters do
+      let _ = k
       let _ = va
       let raw_v = map (\j -> f32.sum (map (\i -> wf32[i][j] * ua[i]) (iota vocab_size))) (iota dim)
       let v_norm = f32.sqrt (f32.sum (map (\x -> x * x) raw_v))
