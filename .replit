@@ -83,12 +83,12 @@ args = "Run Modal Status Bench"
 name = "Run Modal Status Bench"
 author = "agent"
 
-[[workflows.workflow.tasks]]
-task = "shell.exec"
-args = "uv run modal run scripts/modal_status_bench.py"
-
 [workflows.workflow.metadata]
 outputType = "console"
+
+[[workflows.workflow.tasks]]
+task = "shell.exec"
+args = "uv run modal run --detach scripts/modal_status_bench.py"
 
 [[ports]]
 localPort = 8080
