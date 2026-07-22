@@ -1580,157 +1580,188 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
     }
 
     pub fn detectSymmetries(self: *Self, graph: *const SelfSimilarRelationalGraph) ![]SymmetryTransform {
+        const SymmetryPosition = struct {
+            x: f64,
+            y: f64,
+            phase: f64,
+            key: u64,
+        };
+
         var transforms = ArrayList(SymmetryTransform).init(self.allocator);
         errdefer transforms.deinit();
 
-        var cx: f64 = 0.0;
-        var cy: f64 = 0.0;
-        var node_count: usize = 0;
-
-        var positions = ArrayList(struct { x: f64, y: f64, phase: f64, id: []const u8 }).init(self.allocator);
+        var positions = ArrayList(SymmetryPosition).init(self.allocator);
         defer positions.deinit();
 
         var node_iter = graph.nodes.iterator();
         while (node_iter.next()) |entry| {
-            const x = entry.value_ptr.qubit.a.re;
-            const y = entry.value_ptr.qubit.a.im;
-            cx += x;
-            cy += y;
-            node_count += 1;
-            try positions.append(.{ .x = x, .y = y, .phase = entry.value_ptr.phase, .id = entry.key_ptr.* });
+            const raw_x = entry.value_ptr.qubit.a.re;
+            const raw_y = entry.value_ptr.qubit.a.im;
+            const raw_phase = entry.value_ptr.phase;
+            try positions.append(.{
+                .x = if (std.math.isFinite(raw_x)) raw_x else 0.0,
+                .y = if (std.math.isFinite(raw_y)) raw_y else 0.0,
+                .phase = if (std.math.isFinite(raw_phase)) raw_phase else 0.0,
+                .key = std.hash.Wyhash.hash(0x4A4149444553594D, entry.key_ptr.*),
+            });
         }
-        if (node_count > 0) {
-            cx /= @as(f64, @floatFromInt(node_count));
-            cy /= @as(f64, @floatFromInt(node_count));
+
+        std.mem.sort(SymmetryPosition, positions.items, {}, struct {
+            fn lessThan(_: void, left: SymmetryPosition, right: SymmetryPosition) bool {
+                if (left.key != right.key) return left.key < right.key;
+                const left_x: u64 = @bitCast(left.x);
+                const right_x: u64 = @bitCast(right.x);
+                if (left_x != right_x) return left_x < right_x;
+                const left_y: u64 = @bitCast(left.y);
+                const right_y: u64 = @bitCast(right.y);
+                return left_y < right_y;
+            }
+        }.lessThan);
+
+        const maximum_sample_count: usize = 100;
+        const sampled_count = @min(positions.items.len, maximum_sample_count);
+        const sampled_positions = positions.items[0..sampled_count];
+
+        var cx: f64 = 0.0;
+        var cy: f64 = 0.0;
+        for (sampled_positions) |position| {
+            cx += position.x;
+            cy += position.y;
+        }
+        if (sampled_count > 0) {
+            const denominator = @as(f64, @floatFromInt(sampled_count));
+            cx /= denominator;
+            cy /= denominator;
         }
 
         try transforms.append(SymmetryTransform.initWithParams(.identity, [4]f64{ cx, cy, 1.0, 0.0 }));
 
-        if (node_count < 2) {
+        if (sampled_count < 2) {
             return transforms.toOwnedSlice();
         }
 
         var centroid_moment_xx: f64 = 0.0;
         var centroid_moment_xy: f64 = 0.0;
         var centroid_moment_yy: f64 = 0.0;
-        for (positions.items) |pos| {
-            const dx = pos.x - cx;
-            const dy = pos.y - cy;
+        for (sampled_positions) |position| {
+            const dx = position.x - cx;
+            const dy = position.y - cy;
             centroid_moment_xx += dx * dx;
             centroid_moment_xy += dx * dy;
             centroid_moment_yy += dy * dy;
         }
+
         const trace = centroid_moment_xx + centroid_moment_yy;
-        const det_moments = centroid_moment_xx * centroid_moment_yy - centroid_moment_xy * centroid_moment_xy;
-        const discriminant = trace * trace - 4.0 * det_moments;
+        const determinant = centroid_moment_xx * centroid_moment_yy - centroid_moment_xy * centroid_moment_xy;
+        const discriminant = trace * trace - 4.0 * determinant;
         const principal_angle = if (discriminant >= 0.0 and @abs(centroid_moment_xy) > 1e-12)
             0.5 * std.math.atan2(2.0 * centroid_moment_xy, centroid_moment_xx - centroid_moment_yy)
         else
             0.0;
-
         const eccentricity = if (trace > 1e-12)
             @sqrt(@abs(discriminant)) / trace
         else
             0.0;
-
         const reflection_angle = normalizeAngle(principal_angle);
 
         var reflected_positions = ArrayList(struct { x: f64, y: f64 }).init(self.allocator);
         defer reflected_positions.deinit();
-        for (positions.items) |pos| {
-            const dx = pos.x - cx;
-            const dy = pos.y - cy;
+        try reflected_positions.ensureTotalCapacity(sampled_count);
+        for (sampled_positions) |position| {
+            const dx = position.x - cx;
+            const dy = position.y - cy;
             const rx = dx * @cos(2.0 * reflection_angle) + dy * @sin(2.0 * reflection_angle);
             const ry = dx * @sin(2.0 * reflection_angle) - dy * @cos(2.0 * reflection_angle);
-            try reflected_positions.append(.{ .x = cx + rx, .y = cy + ry });
+            reflected_positions.appendAssumeCapacity(.{ .x = cx + rx, .y = cy + ry });
         }
 
         var symmetry_score_reflection: f64 = 0.0;
-        for (reflected_positions.items) |rpos| {
-            var best_dist: f64 = std.math.inf(f64);
-            for (positions.items) |other| {
-                const ddx = other.x - rpos.x;
-                const ddy = other.y - rpos.y;
-                const dist = ddx * ddx + ddy * ddy;
-                if (dist < best_dist) best_dist = dist;
+        for (reflected_positions.items) |reflected_position| {
+            var best_distance: f64 = std.math.inf(f64);
+            for (sampled_positions) |position| {
+                const dx = position.x - reflected_position.x;
+                const dy = position.y - reflected_position.y;
+                const distance = dx * dx + dy * dy;
+                if (distance < best_distance) best_distance = distance;
             }
-            const tolerance = 0.01;
-            if (best_dist < tolerance) {
+            if (best_distance < 0.01) {
                 symmetry_score_reflection += 1.0;
             }
         }
-        symmetry_score_reflection /= @as(f64, @floatFromInt(node_count));
+        symmetry_score_reflection /= @as(f64, @floatFromInt(sampled_count));
 
         if (symmetry_score_reflection > 0.3) {
             try transforms.append(SymmetryTransform.initWithParams(.reflection, [4]f64{ cx, cy, 1.0, reflection_angle }));
         }
 
-        var best_rot_order: usize = 0;
-        var best_rot_score: f64 = 0.0;
+        var best_rotation_order: usize = 0;
+        var best_rotation_score: f64 = 0.0;
         const candidate_orders = [_]usize{ 2, 3, 4, 6 };
         for (candidate_orders) |order| {
             const test_angle = 2.0 * std.math.pi / @as(f64, @floatFromInt(order));
-            var rot_score: f64 = 0.0;
-            for (positions.items) |pos| {
-                const dx = pos.x - cx;
-                const dy = pos.y - cy;
-                const cos_a = @cos(test_angle);
-                const sin_a = @sin(test_angle);
-                const rx = dx * cos_a - dy * sin_a;
-                const ry = dx * sin_a + dy * cos_a;
-                const rotated_x = cx + rx;
-                const rotated_y = cy + ry;
-                var best_dist: f64 = std.math.inf(f64);
-                for (positions.items) |other| {
-                    const ddx = other.x - rotated_x;
-                    const ddy = other.y - rotated_y;
-                    const dist = ddx * ddx + ddy * ddy;
-                    if (dist < best_dist) best_dist = dist;
+            const cosine = @cos(test_angle);
+            const sine = @sin(test_angle);
+            var rotation_score: f64 = 0.0;
+
+            for (sampled_positions) |position| {
+                const dx = position.x - cx;
+                const dy = position.y - cy;
+                const rotated_x = cx + dx * cosine - dy * sine;
+                const rotated_y = cy + dx * sine + dy * cosine;
+                var best_distance: f64 = std.math.inf(f64);
+
+                for (sampled_positions) |candidate| {
+                    const candidate_dx = candidate.x - rotated_x;
+                    const candidate_dy = candidate.y - rotated_y;
+                    const distance = candidate_dx * candidate_dx + candidate_dy * candidate_dy;
+                    if (distance < best_distance) best_distance = distance;
                 }
-                const tolerance = 0.01;
-                if (best_dist < tolerance) {
-                    rot_score += 1.0;
+
+                if (best_distance < 0.01) {
+                    rotation_score += 1.0;
                 }
             }
-            rot_score /= @as(f64, @floatFromInt(node_count));
-            if (rot_score > best_rot_score) {
-                best_rot_score = rot_score;
-                best_rot_order = order;
+
+            rotation_score /= @as(f64, @floatFromInt(sampled_count));
+            if (rotation_score > best_rotation_score) {
+                best_rotation_score = rotation_score;
+                best_rotation_order = order;
             }
         }
 
-        if (best_rot_score > 0.3) {
-            switch (best_rot_order) {
-                4 => {
-                    try transforms.append(SymmetryTransform.initWithParams(.rotation_90, [4]f64{ cx, cy, 1.0, 0.0 }));
-                },
-                2 => {
-                    try transforms.append(SymmetryTransform.initWithParams(.rotation_180, [4]f64{ cx, cy, 1.0, 0.0 }));
-                },
-                3, 6 => {
-                    try transforms.append(SymmetryTransform.initWithParams(.custom_rotation, [4]f64{ cx, cy, 1.0, 2.0 * std.math.pi / @as(f64, @floatFromInt(best_rot_order)) }));
-                },
-                else => {
-                    try transforms.append(SymmetryTransform.initWithParams(.rotation_180, [4]f64{ cx, cy, 1.0, 0.0 }));
-                },
+        if (best_rotation_score > 0.3) {
+            switch (best_rotation_order) {
+                4 => try transforms.append(SymmetryTransform.initWithParams(.rotation_90, [4]f64{ cx, cy, 1.0, 0.0 })),
+                2 => try transforms.append(SymmetryTransform.initWithParams(.rotation_180, [4]f64{ cx, cy, 1.0, 0.0 })),
+                3, 6 => try transforms.append(SymmetryTransform.initWithParams(.custom_rotation, [4]f64{
+                    cx,
+                    cy,
+                    1.0,
+                    2.0 * std.math.pi / @as(f64, @floatFromInt(best_rotation_order)),
+                })),
+                else => try transforms.append(SymmetryTransform.initWithParams(.rotation_180, [4]f64{ cx, cy, 1.0, 0.0 })),
             }
         }
 
         var phase_coherence_sum_sin: f64 = 0.0;
         var phase_coherence_sum_cos: f64 = 0.0;
-        for (positions.items) |pos| {
-            phase_coherence_sum_sin += @sin(pos.phase);
-            phase_coherence_sum_cos += @cos(pos.phase);
-        }
-        const phase_coherence = std.math.sqrt(phase_coherence_sum_sin * phase_coherence_sum_sin + phase_coherence_sum_cos * phase_coherence_sum_cos) / @as(f64, @floatFromInt(node_count));
-
-        if (phase_coherence > 0.5 and node_count >= 2) {
-            var avg_phase = std.math.atan2(phase_coherence_sum_sin, phase_coherence_sum_cos);
-            if (avg_phase < 0.0) avg_phase += 2.0 * std.math.pi;
-            try transforms.append(SymmetryTransform.initWithParams(.custom_rotation, [4]f64{ cx, cy, 1.0, avg_phase }));
+        for (sampled_positions) |position| {
+            phase_coherence_sum_sin += @sin(position.phase);
+            phase_coherence_sum_cos += @cos(position.phase);
         }
 
-        if (eccentricity > 0.1 and node_count >= 2) {
+        const phase_coherence = std.math.sqrt(
+            phase_coherence_sum_sin * phase_coherence_sum_sin +
+                phase_coherence_sum_cos * phase_coherence_sum_cos,
+        ) / @as(f64, @floatFromInt(sampled_count));
+
+        if (phase_coherence > 0.5) {
+            var average_phase = std.math.atan2(phase_coherence_sum_sin, phase_coherence_sum_cos);
+            if (average_phase < 0.0) average_phase += 2.0 * std.math.pi;
+            try transforms.append(SymmetryTransform.initWithParams(.custom_rotation, [4]f64{ cx, cy, 1.0, average_phase }));
+        }
+
+        if (eccentricity > 0.1) {
             try transforms.append(SymmetryTransform.initWithParams(.translation, [4]f64{ cx * 0.01, cy * 0.01, 1.0, 0.0 }));
         }
 

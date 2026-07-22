@@ -127,22 +127,24 @@ entry rsf_backward_full [n][half] (input: [n][half*2]f16) (grad_output: [n][half
     let dx2 = map2 (f16.+) dy2 dx2_from_ds
     in (ds, x2, dy2, y1, dx1 ++ dx2 :> [half*2]f16)
   ) input grad_output
-  let ds_all  = map (\(a,_,_,_,_) -> a) per_tok
-  let x2_all  = map (\(_,b,_,_,_) -> b) per_tok
+  let ds_all = map (\(a,_,_,_,_) -> a) per_tok
+  let x2_all = map (\(_,b,_,_,_) -> b) per_tok
   let dy2_all = map (\(_,_,c,_,_) -> c) per_tok
-  let y1_all  = map (\(_,_,_,d,_) -> d) per_tok
-  let g_in    = map (\(_,_,_,_,e) -> e) per_tok
-  let acc_ws = map (\j ->
-    let inner = map (\k -> f16.sum (map (\i -> ds_all[i][j] f16.* x2_all[i][k]) (iota n))) (iota half)
-    let bias  = f16.sum (map (\i -> ds_all[i][j]) (iota n))
+  let y1_all = map (\(_,_,_,d,_) -> d) per_tok
+  let g_in = map (\(_,_,_,_,e) -> e) per_tok
+  let ds_t = transpose ds_all
+  let x2_t = transpose x2_all
+  let dy2_t = transpose dy2_all
+  let y1_t = transpose y1_all
+  let acc_ws = map2 (\ds_row bias ->
+    let inner = map (\x2_column -> f16.sum (map2 (f16.*) ds_row x2_column)) x2_t
     in inner ++ [bias] :> [half+1]f16
-  ) (iota half)
-  let acc_wt = map (\j ->
-    let inner = map (\k -> f16.sum (map (\i -> dy2_all[i][j] f16.* y1_all[i][k]) (iota n))) (iota half)
-    let bias  = f16.sum (map (\i -> dy2_all[i][j]) (iota n))
+  ) ds_t (map f16.sum ds_t)
+  let acc_wt = map2 (\dy2_row bias ->
+    let inner = map (\y1_column -> f16.sum (map2 (f16.*) dy2_row y1_column)) y1_t
     in inner ++ [bias] :> [half+1]f16
-  ) (iota half)
-  in (acc_ws, acc_wt, g_in)
+  ) dy2_t (map f16.sum dy2_t)
+  in (acc_ws, acc_wt, copy g_in)
 
 let rsf_inverse_flow [half] (y: [half*2]f16)
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
@@ -179,20 +181,49 @@ entry batch_gradients_full [batch_size][seq_len][half]
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
   (clip_min: f16) (clip_max: f16)
   : ([half][half+1]f16, [half][half+1]f16, *[batch_size][seq_len][half*2]f16) =
-  let results = map2 (\inp g_out ->
-    rsf_backward_full inp g_out weights_s weights_t clip_min clip_max
-  ) inputs grad_outputs
-  let gs_list = map (\(gs, _, _) -> gs) results
-  let gt_list = map (\(_, gt, _) -> gt) results
-  let gin_list = map (\(_, _, gin) -> gin) results
-  let gs_total = reduce (map2 (map2 (f16.+))) (replicate half (replicate (half+1) (f16.i32 0))) gs_list
-  let gt_total = reduce (map2 (map2 (f16.+))) (replicate half (replicate (half+1) (f16.i32 0))) gt_list
-  in (copy gs_total, copy gt_total, copy gin_list)
+  let flattened_size = batch_size * seq_len
+  let flat_inputs = flatten_to flattened_size inputs
+  let flat_grad_outputs = flatten_to flattened_size grad_outputs
+  let (grad_s, grad_t, flat_grad_input) = rsf_backward_full flat_inputs flat_grad_outputs weights_s weights_t clip_min clip_max
+  let grad_input = unflatten batch_size seq_len flat_grad_input
+  in (grad_s, grad_t, copy grad_input)
 
 entry compute_initial_grad_l2 [batch_size][seq_len][d]
   (outputs: [batch_size][seq_len][d]f16) (targets: [batch_size][seq_len][d]f16)
   : *[batch_size][seq_len][d]f16 =
   map2 (map2 (map2 (\o t -> (f16.f32 2.0) f16.* (o f16.- t)))) outputs targets
+
+entry batch_compute_loss_masked [batch_size][seq_len][d]
+  (outputs: [batch_size][seq_len][d]f16)
+  (targets: [batch_size][seq_len][d]f16)
+  (lengths: [batch_size]i64) : f16 =
+  let squared_diff_f32 = map3 (\sample target length ->
+    map3 (\output_row target_row position ->
+      if position < i64.max 0 (i64.min seq_len length)
+      then map2 (\o t ->
+        let diff = f32.f16 o - f32.f16 t
+        in diff * diff
+      ) output_row target_row
+      else replicate d 0f32
+    ) sample target (iota seq_len)
+  ) outputs targets lengths
+  let valid_tokens = i64.sum (map (\length -> i64.max 0 (i64.min seq_len length)) lengths)
+  let count = valid_tokens * d
+  in if count <= 0
+     then f16.i32 0
+     else f16.f32 (f32.sum (flatten (flatten squared_diff_f32)) / f32.i64 count)
+
+entry compute_initial_grad_l2_masked [batch_size][seq_len][d]
+  (outputs: [batch_size][seq_len][d]f16)
+  (targets: [batch_size][seq_len][d]f16)
+  (lengths: [batch_size]i64) : *[batch_size][seq_len][d]f16 =
+  map3 (\sample target length ->
+    map3 (\output_row target_row position ->
+      if position < i64.max 0 (i64.min seq_len length)
+      then map2 (\o t -> (f16.f32 2.0) f16.* (o f16.- t)) output_row target_row
+      else replicate d (f16.i32 0)
+    ) sample target (iota seq_len)
+  ) outputs targets lengths
 
 entry xavier_fill_inplace [d] (_weights: *[d][d]f16) (seed: i32) : *[d][d]f16 =
   let scale = f16.sqrt (f16.f32 2.0 f16./ f16.i64 d)
@@ -206,6 +237,9 @@ entry xavier_fill_inplace [d] (_weights: *[d][d]f16) (seed: i32) : *[d][d]f16 =
 
 entry scale_weights_inplace [d] (weights: *[d][d]f16) (scale_factor: f16) : *[d][d]f16 =
   map (map (\w -> w f16./ scale_factor)) weights
+
+entry scale_matrix_f16 [rows][columns] (values: *[rows][columns]f16) (scale_factor: f16) : *[rows][columns]f16 =
+  map (map (\value -> value f16.* scale_factor)) values
 
 entry accumulate_gradients [d] (grad1: *[d][d]f16) (grad2: [d][d]f16) : *[d][d]f16 =
   map2 (map2 (f16.+)) grad1 grad2
@@ -271,11 +305,67 @@ entry embedding_forward [n][vocab_size][dim] (tokens: [n]i64) (weight: [vocab_si
     in weight[t]
   ) tokens
 
+entry embedding_forward_padded [n][batch_size][seq_len][vocab_size][dim]
+  (tokens: [n]i64)
+  (lengths: [batch_size]i64)
+  (positions: [seq_len]i64)
+  (weight: [vocab_size][dim]f16) : *[batch_size][seq_len][dim]f16 =
+  map2 (\batch_index length ->
+    map (\sequence_index ->
+      let flat_index = batch_index * seq_len + sequence_index
+      in if sequence_index < i64.max 0 (i64.min seq_len length) && flat_index < n
+         then let token = tokens[flat_index]
+              let safe_token = if token >= 0 && token < vocab_size then token else 0
+              in weight[safe_token]
+         else replicate dim (f16.i32 0)
+    ) positions
+  ) (iota batch_size) lengths
+
 entry embedding_backward [n][vocab_size][dim] (tokens: [n]i64) (grad_output: [n][dim]f16) (grad_weight: [vocab_size][dim]f16) : *[vocab_size][dim]f16 =
   loop gw = copy grad_weight for i < n do
     let t = if tokens[i] >= 0 && tokens[i] < vocab_size then tokens[i] else 0
     let row_update = map2 (\g acc -> acc f16.+ g) grad_output[i] gw[t]
     in gw with [t] = row_update
+
+entry embedding_backward_padded [n][batch_size][seq_len][dim][vocab_size]
+  (tokens: [n]i64)
+  (lengths: [batch_size]i64)
+  (grad_output: [batch_size][seq_len][dim]f16)
+  (grad_weight: [vocab_size][dim]f16)
+  (clip_norm: f32) : *[vocab_size][dim]f16 =
+  let masked_gradient_f32 = map3 (\sample length batch_index ->
+    map2 (\row sequence_index ->
+      if sequence_index < i64.max 0 (i64.min seq_len length)
+      then map f32.f16 row
+      else replicate dim 0f32
+    ) sample (iota seq_len)
+  ) grad_output lengths (iota batch_size)
+  let flat_values = flatten (flatten masked_gradient_f32)
+  let maximum_absolute_value = reduce f32.max 0f32 (map f32.abs flat_values)
+  let scaled_norm_squared =
+    if maximum_absolute_value > 0f32
+    then f32.sum (map (\value ->
+      let scaled = value / maximum_absolute_value
+      in scaled * scaled
+    ) flat_values)
+    else 0f32
+  let norm = maximum_absolute_value * f32.sqrt scaled_norm_squared
+  let gradient_scale =
+    if clip_norm > 0f32 && norm > clip_norm && norm > 1e-12f32
+    then clip_norm / norm
+    else 1f32
+  let flat_gradient = flatten (map (map (map (\value -> f16.f32 (value * gradient_scale)))) masked_gradient_f32)
+  loop gw = copy grad_weight for flat_index < batch_size * seq_len do
+    let batch_index = flat_index / seq_len
+    let sequence_index = flat_index % seq_len
+    let valid_position = sequence_index < i64.max 0 (i64.min seq_len lengths[batch_index]) && flat_index < n
+    in if valid_position
+       then let token = tokens[flat_index]
+            in if token >= 0 && token < vocab_size
+               then let row_update = map2 (\gradient accumulated -> accumulated f16.+ gradient) flat_gradient[flat_index] gw[token]
+                    in gw with [token] = row_update
+               else gw
+       else gw
 
 entry embedding_update [vocab_size][dim] (weight: *[vocab_size][dim]f16) (grad_weight: [vocab_size][dim]f16) (lr: f16) : *[vocab_size][dim]f16 =
   map2 (map2 (\w g -> w f16.- lr f16.* g)) weight grad_weight

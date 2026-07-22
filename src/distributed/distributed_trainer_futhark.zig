@@ -139,8 +139,8 @@ pub const TrainerConfig = struct {
     momentum: f32 = 0.0,
     max_line_size: usize = 10 * 1024 * 1024,
     max_tokenizer_file_size: usize = 1024 * 1024 * 1024,
-    checkpoint_version: u32 = 10,
-    reasoning_cycles: usize = 50,
+    checkpoint_version: u32 = 7,
+    reasoning_cycles: usize = 1,
     fnds_max_depth: usize = 6,
     fnds_branching: usize = 4,
     fnds_kg_max_depth: usize = 4,
@@ -1601,6 +1601,87 @@ pub const DistributedTrainerFuthark = struct {
         sample_weight: f64,
     };
 
+    fn shouldRunRelationalPass(self: *DistributedTrainerFuthark) bool {
+        const interval: u64 = std.math.cast(u64, self.config.relational_pass_interval) orelse return false;
+        if (interval == 0) return false;
+        const completed_step = std.math.add(u64, self.global_step, 1) catch return false;
+        return completed_step % interval == 0;
+    }
+
+    fn reduceEmbeddingGradientInPlace(
+        self: *DistributedTrainerFuthark,
+        embedding: *accel.EmbeddingAccelerator,
+        local_fraction: f32,
+    ) !void {
+        if (self.coordinator.world_size <= 1) return;
+        if (!std.math.isFinite(local_fraction) or local_fraction < 0.0 or local_fraction > 1.0) return TrainerError.InvalidReductionWeight;
+        const scale = try checkedF32ToF16(local_fraction);
+        try embedding.scaleGradient(scale);
+        try self.accelerator.sync();
+        const gradient_buffer = try embedding.getGradientDevicePtr();
+        try self.coordinator.allReduceFloat16(gradient_buffer.ptr, gradient_buffer.ptr, gradient_buffer.count);
+        try self.coordinator.synchronize();
+    }
+
+    fn reduceLayerStateInPlace(
+        self: *DistributedTrainerFuthark,
+        local_fraction: f32,
+    ) !void {
+        if (self.coordinator.world_size <= 1) return;
+        if (!std.math.isFinite(local_fraction) or local_fraction < 0.0 or local_fraction > 1.0) return TrainerError.InvalidReductionWeight;
+        const scale = try checkedF32ToF16(local_fraction);
+        const kinds = [_]accel.WeightKind{ .weights_s, .weights_t, .velocity_s, .velocity_t };
+
+        var layer_index: usize = 0;
+        while (layer_index < self.num_layers) : (layer_index += 1) {
+            for (kinds) |kind| {
+                try self.accelerator.scaleLayerMatrix(layer_index, kind, scale);
+            }
+        }
+        try self.accelerator.sync();
+
+        layer_index = 0;
+        while (layer_index < self.num_layers) : (layer_index += 1) {
+            for (kinds) |kind| {
+                const buffer = try self.accelerator.getLayerDevicePtr(layer_index, kind);
+                try self.coordinator.allReduceFloat16(buffer.ptr, buffer.ptr, buffer.count);
+            }
+        }
+        try self.coordinator.synchronize();
+    }
+
+    fn updateEmbeddingFromInputGradient(
+        self: *DistributedTrainerFuthark,
+        flat_input_tokens: []const u32,
+        real_sequence_lengths: []const usize,
+        input_gradient: *FutharkArray3DF16,
+        local_fraction: f32,
+        learning_rate: f16,
+    ) !void {
+        if (self.gpu_embedding == null or flat_input_tokens.len == 0) return;
+        const embedding = &self.gpu_embedding.?;
+        const clip_norm = if (self.config.use_normalized_gradient_flow) self.config.gradient_clip_norm else 0.0;
+        try embedding.backwardPaddedAccumulate(
+            flat_input_tokens,
+            real_sequence_lengths,
+            input_gradient,
+            clip_norm,
+        );
+        try self.accelerator.sync();
+        try self.reduceEmbeddingGradientInPlace(embedding, local_fraction);
+        try embedding.applyUpdate(learning_rate);
+        try self.accelerator.sync();
+
+        if (self.config.spectral_iterations > 0) {
+            const embedding_size = std.math.mul(usize, embedding.vocab_size, embedding.dim) catch return TrainerError.ValueOverflow;
+            const spectral_stride: u64 = if (embedding_size > 10_000_000) 100 else 10;
+            const completed_step = std.math.add(u64, self.global_step, 1) catch return TrainerError.ValueOverflow;
+            if (completed_step % spectral_stride == 0) {
+                try self.applyEmbeddingSpectralNormalization();
+            }
+        }
+    }
+
     pub fn trainStepFuthark(self: *DistributedTrainerFuthark, batch: [][]const u8) !StepResult {
         var token_lists = std.ArrayList(std.ArrayList(u32)).init(self.allocator);
         defer {
@@ -1623,279 +1704,212 @@ pub const DistributedTrainerFuthark = struct {
 
         var local_active_samples: u64 = 0;
         for (token_lists.items) |list| {
-            if (list.items.len >= 2) {
-                local_active_samples = try std.math.add(u64, local_active_samples, 1);
-            }
+            if (list.items.len >= 2) local_active_samples = try std.math.add(u64, local_active_samples, 1);
         }
-
         const global_active_samples = try self.allReduceSumU64(local_active_samples);
-        if (global_active_samples == 0) {
-            return StepResult{ .loss = 0.0, .sample_weight = 0.0 };
-        }
+        if (global_active_samples == 0) return StepResult{ .loss = 0.0, .sample_weight = 0.0 };
 
         const maximum_sequence_length = try self.getMaximumSequenceLength();
-
         var local_maximum_prediction_length: u64 = 0;
         for (token_lists.items) |*list| {
             const max_token_count = try std.math.add(usize, maximum_sequence_length, 1);
             if (list.items.len > max_token_count) list.shrinkRetainingCapacity(max_token_count);
             if (list.items.len >= 2) {
-                const pred_len: u64 = @intCast(list.items.len - 1);
-                if (pred_len > local_maximum_prediction_length) local_maximum_prediction_length = pred_len;
+                const prediction_length: u64 = @intCast(list.items.len - 1);
+                if (prediction_length > local_maximum_prediction_length) local_maximum_prediction_length = prediction_length;
             }
         }
 
-        const max_prediction_length_u64 = try self.allReduceMaximumU64(local_maximum_prediction_length);
-        if (max_prediction_length_u64 == 0) return StepResult{ .loss = 0.0, .sample_weight = 0.0 };
-        const max_sequence_length: usize = std.math.cast(usize, max_prediction_length_u64) orelse return TrainerError.ValueOverflow;
+        const maximum_prediction_length = try self.allReduceMaximumU64(local_maximum_prediction_length);
+        if (maximum_prediction_length == 0) return StepResult{ .loss = 0.0, .sample_weight = 0.0 };
+        const sequence_length = std.math.cast(usize, maximum_prediction_length) orelse return TrainerError.ValueOverflow;
 
         var local_token_count: u64 = 0;
         for (token_lists.items) |list| {
-            if (list.items.len >= 2) {
-                local_token_count = try std.math.add(u64, local_token_count, @intCast(list.items.len - 1));
-            }
+            if (list.items.len >= 2) local_token_count = try std.math.add(u64, local_token_count, @intCast(list.items.len - 1));
         }
-
-        const effective_batch_size: usize = blk: {
-            var count: usize = 0;
-            for (token_lists.items) |list| {
-                if (list.items.len >= 2) count += 1;
-            }
-            if (count == 0) count = 1;
-            break :blk count;
-        };
-
-        const batch_rows = try std.math.mul(usize, effective_batch_size, max_sequence_length);
-        const data_elements = try std.math.mul(usize, batch_rows, self.model_dim);
-        const data_size = try std.math.mul(usize, data_elements, @sizeOf(f16));
-
-        var pinned_input = try PinnedMemory.alloc(data_size);
-        defer pinned_input.free();
-        var pinned_target = try PinnedMemory.alloc(data_size);
-        defer pinned_target.free();
-
-        const input_data = pinned_input.asSlice(f16) orelse return TrainerError.AllocationFailed;
-        const target_data = pinned_target.asSlice(f16) orelse return TrainerError.AllocationFailed;
-        if (input_data.len != data_elements or target_data.len != data_elements) return TrainerError.InvalidPinnedMemorySize;
-        @memset(input_data, @as(f16, 0.0));
-        @memset(target_data, @as(f16, 0.0));
 
         var active_lists = std.ArrayList(std.ArrayList(u32)).init(self.allocator);
         defer active_lists.deinit();
         for (token_lists.items) |list| {
             if (list.items.len >= 2) try active_lists.append(list);
         }
+        if (active_lists.items.len == 0) return StepResult{ .loss = 0.0, .sample_weight = 0.0 };
 
-        const real_sequence_lengths = try self.allocator.alloc(usize, active_lists.items.len);
+        const effective_batch_size = active_lists.items.len;
+        const real_sequence_lengths = try self.allocator.alloc(usize, effective_batch_size);
         defer self.allocator.free(real_sequence_lengths);
-        for (active_lists.items, 0..) |token_list, i| {
-            real_sequence_lengths[i] = @min(token_list.items.len - 1, max_sequence_length);
+        for (active_lists.items, 0..) |token_list, index| {
+            real_sequence_lengths[index] = @min(token_list.items.len - 1, sequence_length);
         }
 
-        if (self.gpu_embedding) |*emb| {
-            const flat_size = try std.math.mul(usize, effective_batch_size, max_sequence_length);
-            const flat_input_tokens = try self.allocator.alloc(u32, flat_size);
-            defer self.allocator.free(flat_input_tokens);
-            const flat_target_tokens = try self.allocator.alloc(u32, flat_size);
-            defer self.allocator.free(flat_target_tokens);
-            @memset(flat_input_tokens, 0);
-            @memset(flat_target_tokens, 0);
+        const flat_size = try std.math.mul(usize, effective_batch_size, sequence_length);
+        const flat_input_tokens = try self.allocator.alloc(u32, flat_size);
+        defer self.allocator.free(flat_input_tokens);
+        const flat_target_tokens = try self.allocator.alloc(u32, flat_size);
+        defer self.allocator.free(flat_target_tokens);
+        @memset(flat_input_tokens, 0);
+        @memset(flat_target_tokens, 0);
 
-            for (active_lists.items, 0..) |token_list, batch_index| {
-                const prediction_length = real_sequence_lengths[batch_index];
-                var seq_index: usize = 0;
-                while (seq_index < prediction_length) : (seq_index += 1) {
-                    const flat_idx = try std.math.add(
-                        usize,
-                        try std.math.mul(usize, batch_index, max_sequence_length),
-                        seq_index,
-                    );
-                    const tok = token_list.items[seq_index];
-                    const next_tok = token_list.items[seq_index + 1];
-                    if (@as(usize, tok) >= emb.vocab_size) {
-                        std.debug.print("[Rank {d}] input token {d} >= vocab_size {d}\n", .{ self.coordinator.rank, tok, emb.vocab_size });
-                        return TrainerError.TokenIndexOutOfRange;
-                    }
-                    if (@as(usize, next_tok) >= emb.vocab_size) {
-                        std.debug.print("[Rank {d}] target token {d} >= vocab_size {d}\n", .{ self.coordinator.rank, next_tok, emb.vocab_size });
-                        return TrainerError.TokenIndexOutOfRange;
-                    }
-                    flat_input_tokens[flat_idx] = tok;
-                    flat_target_tokens[flat_idx] = next_tok;
+        for (active_lists.items, 0..) |token_list, batch_index| {
+            const prediction_length = real_sequence_lengths[batch_index];
+            var sequence_index: usize = 0;
+            while (sequence_index < prediction_length) : (sequence_index += 1) {
+                const flat_index = try std.math.add(
+                    usize,
+                    try std.math.mul(usize, batch_index, sequence_length),
+                    sequence_index,
+                );
+                const input_token = token_list.items[sequence_index];
+                const target_token = token_list.items[sequence_index + 1];
+                if (self.gpu_embedding) |embedding| {
+                    if (@as(usize, input_token) >= embedding.vocab_size or @as(usize, target_token) >= embedding.vocab_size) return TrainerError.TokenIndexOutOfRange;
                 }
+                flat_input_tokens[flat_index] = input_token;
+                flat_target_tokens[flat_index] = target_token;
             }
+        }
 
-            var input_emb = try emb.forward(flat_input_tokens);
-            defer input_emb.free(&self.accelerator.ctx);
+        const BatchTensors = struct {
+            inputs: FutharkArray3DF16,
+            targets: FutharkArray3DF16,
+        };
 
-            const in_f16_buf = try self.allocator.alloc(f16, flat_size * self.model_dim);
-            defer self.allocator.free(in_f16_buf);
-            if (futhark.futhark_values_f16_2d(self.accelerator.ctx.ctx, input_emb.arr, @ptrCast(in_f16_buf.ptr)) != 0) return TrainerError.FutharkForwardFailed;
-            try self.accelerator.sync();
-            if (in_f16_buf.len != input_data.len) return TrainerError.IndexOutOfBounds;
-            @memcpy(input_data, in_f16_buf);
+        var tensors = if (self.gpu_embedding) |*embedding| embedding_block: {
+            var inputs = try embedding.forwardPadded(flat_input_tokens, real_sequence_lengths, sequence_length);
+            errdefer inputs.free(&self.accelerator.ctx);
+            const targets = try embedding.forwardPadded(flat_target_tokens, real_sequence_lengths, sequence_length);
+            break :embedding_block BatchTensors{ .inputs = inputs, .targets = targets };
+        } else one_hot_block: {
+            const batch_rows = try std.math.mul(usize, effective_batch_size, sequence_length);
+            const data_elements = try std.math.mul(usize, batch_rows, self.model_dim);
+            const data_size = try std.math.mul(usize, data_elements, @sizeOf(f16));
+            var pinned_input = try PinnedMemory.alloc(data_size);
+            defer pinned_input.free();
+            var pinned_target = try PinnedMemory.alloc(data_size);
+            defer pinned_target.free();
+            const input_data = pinned_input.asSlice(f16) orelse return TrainerError.AllocationFailed;
+            const target_data = pinned_target.asSlice(f16) orelse return TrainerError.AllocationFailed;
+            if (input_data.len != data_elements or target_data.len != data_elements) return TrainerError.InvalidPinnedMemorySize;
+            @memset(input_data, @as(f16, 0.0));
+            @memset(target_data, @as(f16, 0.0));
 
-            var target_emb = try emb.forward(flat_target_tokens);
-            defer target_emb.free(&self.accelerator.ctx);
-
-            const tgt_f16_buf = try self.allocator.alloc(f16, flat_size * self.model_dim);
-            defer self.allocator.free(tgt_f16_buf);
-            if (futhark.futhark_values_f16_2d(self.accelerator.ctx.ctx, target_emb.arr, @ptrCast(tgt_f16_buf.ptr)) != 0) return TrainerError.FutharkForwardFailed;
-            try self.accelerator.sync();
-            if (tgt_f16_buf.len != target_data.len) return TrainerError.IndexOutOfBounds;
-            @memcpy(target_data, tgt_f16_buf);
-        } else {
             for (active_lists.items, 0..) |token_list, batch_index| {
                 const prediction_length = real_sequence_lengths[batch_index];
                 var sequence_index: usize = 0;
                 while (sequence_index < prediction_length) : (sequence_index += 1) {
-                    const token_index: usize = @intCast(token_list.items[sequence_index]);
-                    const next_token: usize = @intCast(token_list.items[sequence_index + 1]);
-                    if (token_index >= self.model_dim or next_token >= self.model_dim) {
-                        std.debug.print("[Rank {d}] one-hot mode token id out of range (idx={d} next={d} model_dim={d})\n", .{ self.coordinator.rank, token_index, next_token, self.model_dim });
-                        return TrainerError.TokenIndexOutOfRange;
-                    }
-                    const row_offset = try std.math.mul(usize, batch_index, max_sequence_length);
-                    const row_index = try std.math.add(usize, row_offset, sequence_index);
+                    const input_token: usize = @intCast(token_list.items[sequence_index]);
+                    const target_token: usize = @intCast(token_list.items[sequence_index + 1]);
+                    if (input_token >= self.model_dim or target_token >= self.model_dim) return TrainerError.TokenIndexOutOfRange;
+                    const row_index = try std.math.add(
+                        usize,
+                        try std.math.mul(usize, batch_index, sequence_length),
+                        sequence_index,
+                    );
                     const base_index = try std.math.mul(usize, row_index, self.model_dim);
-                    const input_index = try std.math.add(usize, base_index, token_index);
-                    const target_index = try std.math.add(usize, base_index, next_token);
+                    const input_index = try std.math.add(usize, base_index, input_token);
+                    const target_index = try std.math.add(usize, base_index, target_token);
                     if (input_index >= input_data.len or target_index >= target_data.len) return TrainerError.IndexOutOfBounds;
                     input_data[input_index] = 1.0;
                     target_data[target_index] = 1.0;
                 }
             }
-            if (self.global_step == 0 and self.coordinator.isRoot() and active_lists.items.len > 0) {
-                const first_list = active_lists.items[0].items;
-                const dump_n: usize = @min(@as(usize, 12), first_list.len);
-                std.debug.print("[Rank 0 step0] one-hot mode, first sample tokens (len={d}): ", .{first_list.len});
-                var i: usize = 0;
-                while (i < dump_n) : (i += 1) std.debug.print("{d} ", .{first_list[i]});
-                std.debug.print("\n[Rank 0 step0] effective_batch_size={d} max_sequence_length={d} model_dim={d}\n", .{ effective_batch_size, max_sequence_length, self.model_dim });
-            }
-        }
 
-        var inputs = try FutharkArray3DF16.newFromFlat(
-            &self.accelerator.ctx,
-            input_data,
-            effective_batch_size,
-            max_sequence_length,
-            self.model_dim,
-        );
-        defer inputs.free(&self.accelerator.ctx);
-        var targets = try FutharkArray3DF16.newFromFlat(
-            &self.accelerator.ctx,
-            target_data,
-            effective_batch_size,
-            max_sequence_length,
-            self.model_dim,
-        );
-        defer targets.free(&self.accelerator.ctx);
-
-        const effective_lr = self.learning_rate * self.vpu_lr_scale;
-        const effective_lr_clamped: f32 = if (effective_lr > 65504.0) 65504.0 else if (effective_lr <= 0.0) self.learning_rate else effective_lr;
-        const learning_rate_f16 = try checkedF32ToF16(effective_lr_clamped);
-        const momentum_f16 = try checkedF32ToF16(self.momentum);
-
-        const want_input_grad = self.gpu_embedding != null;
-
-        if (self.coordinator.world_size <= 1) {
-            var input_grad_single: FutharkArray3DF16 = .{ .arr = null, .dim0 = 0, .dim1 = 0, .dim2 = 0 };
-            var input_grad_single_owned = false;
-            defer if (input_grad_single_owned) input_grad_single.free(&self.accelerator.ctx);
-            const loss_f16 = try self.accelerator.trainingStep(&inputs, &targets, learning_rate_f16, momentum_f16, if (want_input_grad) &input_grad_single else null);
-            if (want_input_grad and input_grad_single.arr != null) input_grad_single_owned = true;
-            try self.accelerator.sync();
-            if (want_input_grad and input_grad_single.arr != null) {
-                try self.applyEmbeddingGradientsFromGrad(
-                    &input_grad_single,
-                    active_lists.items,
-                    real_sequence_lengths,
-                    max_sequence_length,
-                    local_token_count,
-                );
-            }
-            if (self.global_step % self.config.relational_pass_interval == 0) {
-                self.runCoreRelationalPass(active_lists.items) catch |err| {
-                    std.debug.print("[Rank {d}] WARN: runCoreRelationalPass failed: {}\n", .{ self.coordinator.rank, err });
-                };
-            }
-            const loss: f32 = @floatCast(loss_f16);
-            if (!std.math.isFinite(loss)) return TrainerError.InvalidLoss;
-            return StepResult{
-                .loss = loss,
-                .sample_weight = @as(f64, @floatFromInt(local_token_count)),
-            };
-        }
-
-        const snapshots = try self.captureLayerSnapshots();
-        defer self.freeLayerSnapshots(snapshots);
-
-        var input_grad_multi: FutharkArray3DF16 = .{ .arr = null, .dim0 = 0, .dim1 = 0, .dim2 = 0 };
-        var input_grad_multi_owned = false;
-        defer if (input_grad_multi_owned) input_grad_multi.free(&self.accelerator.ctx);
-        const local_loss_f16 = try self.accelerator.trainingStep(&inputs, &targets, learning_rate_f16, momentum_f16, if (want_input_grad) &input_grad_multi else null);
-        if (want_input_grad and input_grad_multi.arr != null) input_grad_multi_owned = true;
-        try self.accelerator.sync();
-        if (want_input_grad and input_grad_multi.arr != null) {
-            try self.applyEmbeddingGradientsFromGrad(
-                &input_grad_multi,
-                active_lists.items,
-                real_sequence_lengths,
-                max_sequence_length,
-                local_token_count,
+            var inputs = try FutharkArray3DF16.newFromFlat(
+                &self.accelerator.ctx,
+                input_data,
+                effective_batch_size,
+                sequence_length,
+                self.model_dim,
             );
-        }
-        const local_loss: f32 = @floatCast(local_loss_f16);
-        if (!std.math.isFinite(local_loss)) return TrainerError.InvalidLoss;
+            errdefer inputs.free(&self.accelerator.ctx);
+            const targets = try FutharkArray3DF16.newFromFlat(
+                &self.accelerator.ctx,
+                target_data,
+                effective_batch_size,
+                sequence_length,
+                self.model_dim,
+            );
+            break :one_hot_block BatchTensors{ .inputs = inputs, .targets = targets };
+        };
+        defer tensors.inputs.free(&self.accelerator.ctx);
+        defer tensors.targets.free(&self.accelerator.ctx);
 
-        const global_token_count_u64 = try self.allReduceSumU64(local_token_count);
-        if (global_token_count_u64 == 0) return StepResult{ .loss = 0.0, .sample_weight = 0.0 };
-        const local_fraction: f32 = @floatCast(
-            @as(f64, @floatFromInt(local_token_count)) /
-                @as(f64, @floatFromInt(global_token_count_u64)),
-        );
+        const global_token_count = if (self.coordinator.world_size > 1)
+            try self.allReduceSumU64(local_token_count)
+        else
+            local_token_count;
+        if (global_token_count == 0) return StepResult{ .loss = 0.0, .sample_weight = 0.0 };
+        const local_fraction: f32 = if (self.coordinator.world_size > 1)
+            @floatCast(
+                @as(f64, @floatFromInt(local_token_count)) /
+                    @as(f64, @floatFromInt(global_token_count)),
+            )
+        else
+            1.0;
         if (!std.math.isFinite(local_fraction) or local_fraction < 0.0 or local_fraction > 1.0) return TrainerError.InvalidReductionWeight;
 
-        for (snapshots, 0..) |snapshot, layer_index| {
-            const current_ws = try self.readLayerMatrix(layer_index, .weights_s);
-            const current_wt = try self.readLayerMatrix(layer_index, .weights_t);
-            const current_vs = try self.readLayerMatrix(layer_index, .velocity_s);
-            const current_vt = try self.readLayerMatrix(layer_index, .velocity_t);
-
-            defer self.allocator.free(current_ws);
-            defer self.allocator.free(current_wt);
-            defer self.allocator.free(current_vs);
-            defer self.allocator.free(current_vt);
-
-            try subtractLayerSnapshot(current_ws, snapshot.weights_s);
-            try subtractLayerSnapshot(current_wt, snapshot.weights_t);
-            try subtractLayerSnapshot(current_vs, snapshot.velocity_s);
-            try subtractLayerSnapshot(current_vt, snapshot.velocity_t);
-
-            try self.reduceWeightedDeltaInPlace(current_ws, local_fraction);
-            try self.reduceWeightedDeltaInPlace(current_wt, local_fraction);
-            try self.reduceWeightedDeltaInPlace(current_vs, local_fraction);
-            try self.reduceWeightedDeltaInPlace(current_vt, local_fraction);
-
-            try self.applyLayerMatrix(layer_index, snapshot.weights_s, current_ws, .weights_s);
-            try self.applyLayerMatrix(layer_index, snapshot.weights_t, current_wt, .weights_t);
-            try self.applyLayerMatrix(layer_index, snapshot.velocity_s, current_vs, .velocity_s);
-            try self.applyLayerMatrix(layer_index, snapshot.velocity_t, current_vt, .velocity_t);
+        const effective_learning_rate = self.learning_rate * self.vpu_lr_scale;
+        const clamped_learning_rate: f32 = if (effective_learning_rate > 65504.0)
+            65504.0
+        else if (effective_learning_rate <= 0.0)
+            self.learning_rate
+        else
+            effective_learning_rate;
+        const learning_rate = try checkedF32ToF16(clamped_learning_rate);
+        const momentum = try checkedF32ToF16(self.momentum);
+        const completed_step = std.math.add(u64, self.global_step, 1) catch return TrainerError.ValueOverflow;
+        const report_progress = self.coordinator.isRoot() and (self.global_step == 0 or completed_step % 10 == 0);
+        if (report_progress) {
+            std.debug.print(
+                "[Rank 0] Step {d} start batch={d} seq={d} dim={d} layers={d} tokens={d}\n",
+                .{ completed_step, effective_batch_size, sequence_length, self.model_dim, self.num_layers, local_token_count },
+            );
         }
+
+        var training_result = try self.accelerator.trainingStep(
+            &tensors.inputs,
+            &tensors.targets,
+            real_sequence_lengths,
+            learning_rate,
+            momentum,
+        );
+        defer training_result.input_gradient.free(&self.accelerator.ctx);
         try self.accelerator.sync();
 
-        if (self.global_step % self.config.relational_pass_interval == 0) {
+        if (report_progress) std.debug.print("[Rank 0] Step {d} RSF/OFTB backward complete\n", .{completed_step});
+
+        try self.updateEmbeddingFromInputGradient(
+            flat_input_tokens,
+            real_sequence_lengths,
+            &training_result.input_gradient,
+            local_fraction,
+            learning_rate,
+        );
+        try self.reduceLayerStateInPlace(local_fraction);
+
+        if (report_progress) std.debug.print("[Rank 0] Step {d} parameter reduction complete\n", .{completed_step});
+
+        if (self.shouldRunRelationalPass()) {
+            if (self.coordinator.isRoot()) std.debug.print("[Rank 0] Step {d} relational pass start\n", .{completed_step});
             self.runCoreRelationalPass(active_lists.items) catch |err| {
                 std.debug.print("[Rank {d}] WARN: runCoreRelationalPass failed: {}\n", .{ self.coordinator.rank, err });
             };
+            if (self.coordinator.isRoot()) std.debug.print("[Rank 0] Step {d} relational pass complete\n", .{completed_step});
         }
 
-        var global_loss = [1]f32{local_loss * local_fraction};
-        try self.allReduceFloat32Values(global_loss[0..]);
-        if (!std.math.isFinite(global_loss[0])) return TrainerError.InvalidLoss;
+        const local_loss: f32 = @floatCast(training_result.loss);
+        if (!std.math.isFinite(local_loss)) return TrainerError.InvalidLoss;
+        var reduced_loss = local_loss;
+        if (self.coordinator.world_size > 1) {
+            var global_loss = [1]f32{local_loss * local_fraction};
+            try self.allReduceFloat32Values(global_loss[0..]);
+            reduced_loss = global_loss[0];
+        }
+        if (!std.math.isFinite(reduced_loss)) return TrainerError.InvalidLoss;
+        if (report_progress) std.debug.print("[Rank 0] Step {d} complete loss={d:.6}\n", .{ completed_step, reduced_loss });
         return StepResult{
-            .loss = global_loss[0],
+            .loss = reduced_loss,
             .sample_weight = @as(f64, @floatFromInt(local_token_count)),
         };
     }
@@ -2579,139 +2593,6 @@ pub const DistributedTrainerFuthark = struct {
         std.debug.print("Checkpoint loaded from {s} at step {d}\n", .{ path, self.global_step });
     }
 
-    fn freeFuthark3D(fctx: ?*futhark.struct_futhark_context, arr: ?*futhark.struct_futhark_f16_3d) void {
-        if (arr) |a| _ = futhark.futhark_free_f16_3d(fctx, a);
-    }
-
-    fn applyEmbeddingGradientsFromGrad(
-        self: *DistributedTrainerFuthark,
-        input_grad: *FutharkArray3DF16,
-        token_items: []const std.ArrayList(u32),
-        real_sequence_lengths: []const usize,
-        max_sequence_length: usize,
-        local_token_count: u64,
-    ) !void {
-        if (local_token_count == 0) return;
-
-        const futhark_context = self.accelerator.ctx.ctx orelse return TrainerError.FutharkContextUnavailable;
-
-        const total_packed = std.math.cast(usize, local_token_count) orelse return TrainerError.ValueOverflow;
-        const per_sample_gradient_length = max_sequence_length * self.model_dim;
-        const total_3d_elements = input_grad.dim0 * input_grad.dim1 * input_grad.dim2;
-
-        const host_gradient = try self.allocator.alloc(f16, total_3d_elements);
-        defer self.allocator.free(host_gradient);
-
-        const copy_result = futhark.futhark_values_f16_3d(futhark_context, input_grad.arr, @ptrCast(host_gradient.ptr));
-        if (copy_result != 0) return TrainerError.FutharkGradientCopyFailed;
-        try self.accelerator.sync();
-
-        const packed_tokens = try self.allocator.alloc(u32, total_packed);
-        defer self.allocator.free(packed_tokens);
-        const packed_grad_f16 = try self.allocator.alloc(f16, total_packed * self.model_dim);
-        defer self.allocator.free(packed_grad_f16);
-
-        var write_pos: usize = 0;
-        for (token_items, 0..) |token_list, batch_index| {
-            if (token_list.items.len < 2) continue;
-            const seq_len = real_sequence_lengths[batch_index];
-            const batch_grad_base = batch_index * per_sample_gradient_length;
-            for (0..seq_len) |seq_index| {
-                packed_tokens[write_pos] = token_list.items[seq_index];
-                const src_offset = batch_grad_base + seq_index * self.model_dim;
-                if (src_offset + self.model_dim > host_gradient.len) return TrainerError.IndexOutOfBounds;
-                @memcpy(
-                    packed_grad_f16[write_pos * self.model_dim .. (write_pos + 1) * self.model_dim],
-                    host_gradient[src_offset .. src_offset + self.model_dim],
-                );
-                write_pos += 1;
-            }
-        }
-        if (write_pos != total_packed) return TrainerError.IndexOutOfBounds;
-
-        if (self.config.use_normalized_gradient_flow and packed_grad_f16.len > 0) {
-            var maximum_absolute_value: f32 = 0.0;
-            for (packed_grad_f16) |value| {
-                const fv: f32 = @floatCast(value);
-                if (!std.math.isFinite(fv)) return TrainerError.InvalidGradient;
-                const av = @abs(fv);
-                if (av > maximum_absolute_value) maximum_absolute_value = av;
-            }
-            if (maximum_absolute_value > 0.0) {
-                var scaled_norm_squared: f64 = 0.0;
-                for (packed_grad_f16) |value| {
-                    const fv: f64 = @floatCast(@as(f32, @floatCast(value)));
-                    const scaled = fv / @as(f64, @floatCast(maximum_absolute_value));
-                    scaled_norm_squared += scaled * scaled;
-                }
-                const norm = @as(f64, @floatCast(maximum_absolute_value)) * @sqrt(scaled_norm_squared);
-                if (!std.math.isFinite(norm)) return TrainerError.InvalidGradient;
-                const clip_norm: f64 = @as(f64, @floatCast(self.config.gradient_clip_norm));
-                if (norm > clip_norm and norm > 1e-12) {
-                    const scale: f32 = @floatCast(clip_norm / norm);
-                    for (packed_grad_f16) |*value| {
-                        value.* = @floatCast(@as(f32, @floatCast(value.*)) * scale);
-                    }
-                }
-            }
-        }
-
-        if (self.gpu_embedding) |*emb| {
-            if (total_packed > 0) {
-                var grad_arr = try accel.FutharkArray2DF16.newFromFlat(
-                    &self.accelerator.ctx,
-                    packed_grad_f16,
-                    total_packed,
-                    self.model_dim,
-                );
-                defer grad_arr.free(&self.accelerator.ctx);
-
-                if (self.coordinator.world_size > 1) {
-                    try emb.backwardAccumulate(packed_tokens, &grad_arr);
-                    try self.accelerator.sync();
-
-                    const grad_flat_f16 = try emb.readGradFlat(self.allocator);
-                    defer self.allocator.free(grad_flat_f16);
-                    const grad_flat_f32 = try self.allocator.alloc(f32, grad_flat_f16.len);
-                    defer self.allocator.free(grad_flat_f32);
-                    for (grad_flat_f16, 0..) |g, gi| grad_flat_f32[gi] = @floatCast(g);
-
-                    const global_token_count_for_avg = try self.allReduceSumU64(local_token_count);
-                    if (global_token_count_for_avg == 0) {
-                        try self.allReduceFloat32Values(grad_flat_f32);
-                    } else {
-                        const local_weight: f32 = @floatCast(@as(f64, @floatFromInt(local_token_count)) / @as(f64, @floatFromInt(global_token_count_for_avg)));
-                        for (grad_flat_f32) |*g| g.* *= local_weight;
-                        try self.allReduceFloat32Values(grad_flat_f32);
-                    }
-
-                    const reduced_grad_f16 = try self.allocator.alloc(f16, grad_flat_f32.len);
-                    defer self.allocator.free(reduced_grad_f16);
-                    for (grad_flat_f32, 0..) |g, gi| reduced_grad_f16[gi] = @floatCast(g);
-                    try emb.setGradFromFlat(reduced_grad_f16);
-                } else {
-                    try emb.backwardAccumulate(packed_tokens, &grad_arr);
-                    try self.accelerator.sync();
-                }
-
-                const eff_lr = self.learning_rate * self.vpu_lr_scale;
-                const eff_lr_clamped: f32 = if (eff_lr > 65504.0) 65504.0 else if (eff_lr <= 0.0) self.learning_rate else eff_lr;
-                const lr_f16 = try checkedF32ToF16(eff_lr_clamped);
-                try emb.applyUpdate(lr_f16);
-                try self.accelerator.sync();
-            }
-        }
-
-        if (self.config.spectral_iterations > 0) {
-            if (self.gpu_embedding == null) return;
-            const emb_ref = &self.gpu_embedding.?;
-            const emb_size = emb_ref.vocab_size *% emb_ref.dim;
-            const spectral_stride: u64 = if (emb_size > 10_000_000) 100 else 10;
-            if (self.global_step % spectral_stride == 0) {
-                try self.applyEmbeddingSpectralNormalization();
-            }
-        }
-    }
 
     fn ensureSpectralState(
         self: *DistributedTrainerFuthark,

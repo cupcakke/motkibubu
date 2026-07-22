@@ -870,6 +870,48 @@ pub fn main() !void {
         return error.InvalidConfig;
     }
 
+    const reasoning_cycles_string_owned: ?[]u8 = std.process.getEnvVarOwned(
+        allocator,
+        "JAIDE_REASONING_CYCLES",
+    ) catch null;
+    defer if (reasoning_cycles_string_owned) |owned| allocator.free(owned);
+
+    const reasoning_cycles: usize = if (reasoning_cycles_string_owned) |value|
+        std.fmt.parseInt(usize, value, 10) catch |err| {
+            std.debug.print(
+                "[Rank {d}] ERROR: invalid JAIDE_REASONING_CYCLES='{s}': {}\n",
+                .{ rank, value, err },
+            );
+            return error.InvalidConfig;
+        }
+    else
+        1;
+
+    if (reasoning_cycles == 0) {
+        return error.InvalidConfig;
+    }
+
+    const relational_pass_interval_string_owned: ?[]u8 = std.process.getEnvVarOwned(
+        allocator,
+        "JAIDE_RELATIONAL_PASS_INTERVAL",
+    ) catch null;
+    defer if (relational_pass_interval_string_owned) |owned| allocator.free(owned);
+
+    const relational_pass_interval: usize = if (relational_pass_interval_string_owned) |value|
+        std.fmt.parseInt(usize, value, 10) catch |err| {
+            std.debug.print(
+                "[Rank {d}] ERROR: invalid JAIDE_RELATIONAL_PASS_INTERVAL='{s}': {}\n",
+                .{ rank, value, err },
+            );
+            return error.InvalidConfig;
+        }
+    else
+        50;
+
+    if (relational_pass_interval == 0) {
+        return error.InvalidConfig;
+    }
+
     const dataset_path_owned: ?[]u8 = std.process.getEnvVarOwned(
         allocator,
         "JAIDE_DATASET",
@@ -1037,6 +1079,8 @@ pub fn main() !void {
 
         var trainer_config: TrainerConfig = .{};
         trainer_config.learning_rate = learning_rate;
+        trainer_config.reasoning_cycles = reasoning_cycles;
+        trainer_config.relational_pass_interval = relational_pass_interval;
 
         const components = TrainerComponents{
             .tokenizer = tokenizer,
@@ -1168,6 +1212,13 @@ pub fn main() !void {
 
     while (epoch < num_epochs) : (epoch += 1) {
         var epoch_timer = try std.time.Timer.start();
+
+        if (coordinator.isRoot()) {
+            std.debug.print(
+                "[Epoch {d}/{d}] Starting\n",
+                .{ epoch + 1, num_epochs },
+            );
+        }
 
         const average_loss = trainer.trainEpoch(samples) catch |err| {
             std.debug.print(

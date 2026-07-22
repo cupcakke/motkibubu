@@ -135,6 +135,13 @@ pub extern "c" fn futhark_entry_rsf_backward(
 
 pub extern "c" fn futhark_entry_scale_weights_inplace(ctx: ?*struct_futhark_context, out: ?*?*struct_futhark_f16_2d, weights: ?*struct_futhark_f16_2d, scale: u16) c_int;
 
+pub extern "c" fn futhark_entry_scale_matrix_f16(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f16_2d,
+    values: ?*struct_futhark_f16_2d,
+    scale_factor: u16,
+) c_int;
+
 pub extern "c" fn futhark_free_opaque_tup5_arr2d_f16_arr2d_f16_arr2d_f16_arr2d_f16_f16(
     ctx: ?*struct_futhark_context,
     obj: ?*struct_futhark_opaque_tup5_training_step,
@@ -208,6 +215,22 @@ pub extern "c" fn futhark_entry_compute_initial_grad_l2(
     in0_outputs: ?*const struct_futhark_f16_3d,
     in1_targets: ?*const struct_futhark_f16_3d,
 ) c_int;
+pub extern "c" fn futhark_entry_batch_compute_loss_masked(
+    ctx: ?*struct_futhark_context,
+    out: ?*u16,
+    in0_outputs: ?*const struct_futhark_f16_3d,
+    in1_targets: ?*const struct_futhark_f16_3d,
+    in2_lengths: ?*const struct_futhark_i64_1d,
+) c_int;
+
+pub extern "c" fn futhark_entry_compute_initial_grad_l2_masked(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f16_3d,
+    in0_outputs: ?*const struct_futhark_f16_3d,
+    in1_targets: ?*const struct_futhark_f16_3d,
+    in2_lengths: ?*const struct_futhark_i64_1d,
+) c_int;
+
 
 pub extern "c" fn futhark_entry_batch_gradients_full(
     ctx: ?*struct_futhark_context,
@@ -303,6 +326,25 @@ pub extern "c" fn futhark_entry_embedding_backward(
     grad_output: ?*const struct_futhark_f16_2d,
     grad_weight: ?*const struct_futhark_f16_2d,
 ) c_int;
+pub extern "c" fn futhark_entry_embedding_forward_padded(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f16_3d,
+    tokens: ?*const struct_futhark_i64_1d,
+    lengths: ?*const struct_futhark_i64_1d,
+    positions: ?*const struct_futhark_i64_1d,
+    weight: ?*const struct_futhark_f16_2d,
+) c_int;
+
+pub extern "c" fn futhark_entry_embedding_backward_padded(
+    ctx: ?*struct_futhark_context,
+    out: ?*?*struct_futhark_f16_2d,
+    tokens: ?*const struct_futhark_i64_1d,
+    lengths: ?*const struct_futhark_i64_1d,
+    grad_output: ?*const struct_futhark_f16_3d,
+    grad_weight: ?*const struct_futhark_f16_2d,
+    clip_norm: f32,
+) c_int;
+
 
 pub extern "c" fn futhark_entry_embedding_update(
     ctx: ?*struct_futhark_context,

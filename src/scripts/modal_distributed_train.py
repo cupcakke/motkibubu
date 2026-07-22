@@ -197,7 +197,7 @@ def _ensure_binary_in_cache(volume: modal.Volume) -> str:
     if BINARY_CACHE_PATH.is_file() and cached_version == expected_version:
         print(f"Reusing cached GPU binary ({expected_version[:12]})")
         return expected_version
-    print(f"Building GPU binary (version {expected_version[:12]})...")
+    print(f"Building GPU binary (version {expected_version[:12]})")
     os.chdir(str(PROJECT_MOUNT_PATH))
     _build_zig_gpu(str(PROJECT_MOUNT_PATH), force=True)
     _ensure_dir(CHECKPOINT_MOUNT_PATH)
@@ -328,6 +328,8 @@ def train_all_ranks(
     base_env["JAIDE_MAX_SAMPLES"] = str(sample_count)
     base_env["JAIDE_MAX_SEQ_LEN"] = "2048"
     base_env["JAIDE_LEARNING_RATE"] = "0.0001"
+    base_env["JAIDE_REASONING_CYCLES"] = "1"
+    base_env["JAIDE_RELATIONAL_PASS_INTERVAL"] = "50"
     if VOCAB_PATH.is_file() and VOCAB_PATH.stat().st_size > 0:
         base_env["JAIDE_VOCAB_READY"] = "1"
         _log(f"existing vocab found at {VOCAB_PATH} ({VOCAB_PATH.stat().st_size} bytes), skipping BPE training (JAIDE_VOCAB_READY=1)")

@@ -948,9 +948,9 @@ pub const InferenceServer = struct {
                     if (self.chaos_kernel) |*kernel| {
                         var orchestrator = ReasoningOrchestrator.init(self.allocator, graph, esso_opt, kernel);
                         defer orchestrator.deinit();
-                        var reasoning_cycles: usize = 50;
+                        var reasoning_cycles: usize = 1;
                         if (std.posix.getenv("JAIDE_REASONING_CYCLES")) |cycles_str| {
-                            reasoning_cycles = std.fmt.parseInt(usize, cycles_str, 10) catch 50;
+                            reasoning_cycles = std.fmt.parseInt(usize, cycles_str, 10) catch 1;
                         }
                         _ = orchestrator.runHierarchicalReasoning(reasoning_cycles) catch {};
                     }

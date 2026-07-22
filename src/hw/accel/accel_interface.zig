@@ -533,6 +533,11 @@ pub const RSFLayer = struct {
     }
 };
 
+pub const TrainingStepResult = struct {
+    loss: f16,
+    input_gradient: FutharkArray3DF16,
+};
+
 pub const RSFAccelerator = struct {
     ctx: FutharkContext,
     layers: []RSFLayer,
@@ -619,8 +624,8 @@ pub const RSFAccelerator = struct {
             .layers_owner = allocator,
             .model_dim = model_dim,
             .num_layers = num_layers,
-            .clip_min = @as(f16, -2.0),
-            .clip_max = @as(f16, 2.0),
+            .clip_min = @as(f16, -5.0),
+            .clip_max = @as(f16, 5.0),
             .initialized = true,
         };
     }
@@ -686,300 +691,262 @@ pub const RSFAccelerator = struct {
         self: *Self,
         inputs: *FutharkArray3DF16,
         targets: *FutharkArray3DF16,
+        sequence_lengths: []const usize,
         learning_rate: f16,
         momentum: f16,
-        out_input_grad: ?*FutharkArray3DF16,
-    ) AccelError!f16 {
+    ) AccelError!TrainingStepResult {
         if (!self.initialized) return AccelError.NullPointer;
         if (self.ctx.ctx == null) return AccelError.NullPointer;
         if (inputs.arr == null or targets.arr == null) return AccelError.NullPointer;
         if (self.layers.len == 0) return AccelError.NullPointer;
+        if (inputs.dim0 != targets.dim0 or inputs.dim1 != targets.dim1 or inputs.dim2 != targets.dim2) return AccelError.InvalidDimensions;
+        if (inputs.dim2 != self.model_dim or sequence_lengths.len != inputs.dim0) return AccelError.InvalidDimensions;
+
+        const lengths_i64 = std.heap.page_allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed;
+        defer std.heap.page_allocator.free(lengths_i64);
+        for (sequence_lengths, 0..) |length, index| {
+            if (length > inputs.dim1) return AccelError.InvalidDimensions;
+            lengths_i64[index] = @intCast(length);
+        }
+        var lengths_array = try FutharkArray1DI64.newFromSlice(&self.ctx, lengths_i64);
+        defer lengths_array.free(&self.ctx);
 
         const lr_bits: u16 = @bitCast(learning_rate);
         const momentum_bits: u16 = @bitCast(momentum);
         const clip_min_bits: u16 = @bitCast(self.clip_min);
         const clip_max_bits: u16 = @bitCast(self.clip_max);
-
         const n_layers = self.layers.len;
 
         var current_act: ?*futhark.struct_futhark_f16_3d = inputs.arr;
-        var current_act_owned: bool = false;
+        var current_act_owned = false;
         var grad_out: ?*futhark.struct_futhark_f16_3d = null;
 
         errdefer {
-            if (grad_out) |g| {
-                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, g);
+            if (grad_out) |gradient| {
+                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, gradient);
                 grad_out = null;
             }
             if (current_act_owned) {
-                if (current_act) |act| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, act);
+                if (current_act) |activation| {
+                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, activation);
                     current_act = null;
                 }
                 current_act_owned = false;
             }
         }
 
-        var li: usize = 0;
-        while (li < n_layers) : (li += 1) {
-            const layer = &self.layers[li];
+        var layer_index: usize = 0;
+        while (layer_index < n_layers) : (layer_index += 1) {
+            const layer = &self.layers[layer_index];
             if (layer.weights_s.arr == null or layer.weights_t.arr == null) return AccelError.NullPointer;
 
-            var rsf_out: ?*futhark.struct_futhark_f16_3d = null;
-            const rc = futhark.futhark_entry_batch_forward(
+            var rsf_output: ?*futhark.struct_futhark_f16_3d = null;
+            const forward_result = futhark.futhark_entry_batch_forward(
                 self.ctx.ctx,
-                &rsf_out,
+                &rsf_output,
                 current_act,
                 layer.weights_s.arr,
                 layer.weights_t.arr,
                 clip_min_bits,
                 clip_max_bits,
             );
-            if (rc != 0 or rsf_out == null) {
-                const err_str = futhark.futhark_context_get_error(self.ctx.ctx);
-                if (err_str) |s| std.debug.print("[Futhark batch_forward L{d} error] {s}\n", .{ li, std.mem.span(s) });
-                if (rsf_out) |out| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, out);
-                }
+            if (forward_result != 0 or rsf_output == null) {
+                const error_string = futhark.futhark_context_get_error(self.ctx.ctx);
+                if (error_string) |message| std.debug.print("[Futhark batch_forward L{d} error] {s}\n", .{ layer_index, std.mem.span(message) });
+                if (rsf_output) |output| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, output);
                 return AccelError.FutharkForwardFailed;
             }
 
             if (current_act_owned) {
-                if (current_act) |act| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, act);
-                }
+                if (current_act) |activation| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, activation);
             }
-            current_act = rsf_out;
+            current_act = rsf_output;
             current_act_owned = true;
 
-            var oftb_out: ?*futhark.struct_futhark_f16_3d = null;
-            const oftb_rc = futhark.futhark_entry_batch_oftb_forward(
-                self.ctx.ctx,
-                &oftb_out,
-                current_act,
-            );
-            if (current_act) |act| {
-                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, act);
-            }
+            var oftb_output: ?*futhark.struct_futhark_f16_3d = null;
+            const oftb_result = futhark.futhark_entry_batch_oftb_forward(self.ctx.ctx, &oftb_output, current_act);
+            if (current_act) |activation| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, activation);
             current_act = null;
             current_act_owned = false;
-            if (oftb_rc != 0 or oftb_out == null) {
-                if (oftb_out) |out| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, out);
-                }
+            if (oftb_result != 0 or oftb_output == null) {
+                if (oftb_output) |output| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, output);
                 return AccelError.FutharkForwardFailed;
             }
-            current_act = oftb_out;
+            current_act = oftb_output;
             current_act_owned = true;
         }
 
-        if (current_act == null) return AccelError.NullPointer;
-
+        const final_activation = current_act orelse return AccelError.NullPointer;
         var loss_bits: u16 = 0;
-        const loss_rc = futhark.futhark_entry_batch_compute_loss(
+        const loss_result = futhark.futhark_entry_batch_compute_loss_masked(
             self.ctx.ctx,
             &loss_bits,
-            current_act,
+            final_activation,
             targets.arr,
+            lengths_array.arr,
         );
-        if (loss_rc != 0) {
-            const err_str = futhark.futhark_context_get_error(self.ctx.ctx);
-            if (err_str) |s| std.debug.print("[Futhark batch_compute_loss error] {s}\n", .{std.mem.span(s)});
+        if (loss_result != 0) {
+            const error_string = futhark.futhark_context_get_error(self.ctx.ctx);
+            if (error_string) |message| std.debug.print("[Futhark batch_compute_loss_masked error] {s}\n", .{std.mem.span(message)});
             return AccelError.FutharkComputeLossFailed;
         }
-        const loss_f16: f16 = @bitCast(loss_bits);
+        const loss: f16 = @bitCast(loss_bits);
 
-        const gseed_rc = futhark.futhark_entry_compute_initial_grad_l2(
+        const gradient_seed_result = futhark.futhark_entry_compute_initial_grad_l2_masked(
             self.ctx.ctx,
             &grad_out,
-            current_act,
+            final_activation,
             targets.arr,
+            lengths_array.arr,
         );
-        if (gseed_rc != 0 or grad_out == null) {
-            const err_str = futhark.futhark_context_get_error(self.ctx.ctx);
-            if (err_str) |s| std.debug.print("[Futhark initial_grad_l2 error] {s}\n", .{std.mem.span(s)});
+        if (gradient_seed_result != 0 or grad_out == null) {
+            const error_string = futhark.futhark_context_get_error(self.ctx.ctx);
+            if (error_string) |message| std.debug.print("[Futhark compute_initial_grad_l2_masked error] {s}\n", .{std.mem.span(message)});
             return AccelError.FutharkBackwardFailed;
         }
 
-        var lb: usize = n_layers;
-        while (lb > 0) {
-            lb -= 1;
-            const layer = &self.layers[lb];
-
+        var backward_layer = n_layers;
+        while (backward_layer > 0) {
+            backward_layer -= 1;
+            const layer = &self.layers[backward_layer];
             if (current_act == null or grad_out == null) return AccelError.NullPointer;
             if (layer.weights_s.arr == null or layer.weights_t.arr == null) return AccelError.NullPointer;
 
-            var rsf_out_reconstructed: ?*futhark.struct_futhark_f16_3d = null;
-            const oftb_inv_rc = futhark.futhark_entry_batch_oftb_backward(
+            var rsf_output_reconstructed: ?*futhark.struct_futhark_f16_3d = null;
+            const oftb_inverse_result = futhark.futhark_entry_batch_oftb_backward(
                 self.ctx.ctx,
-                &rsf_out_reconstructed,
+                &rsf_output_reconstructed,
                 current_act,
             );
-            if (oftb_inv_rc != 0 or rsf_out_reconstructed == null) {
-                if (rsf_out_reconstructed) |out| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, out);
-                }
+            if (oftb_inverse_result != 0 or rsf_output_reconstructed == null) {
+                if (rsf_output_reconstructed) |output| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, output);
                 return AccelError.FutharkBackwardFailed;
             }
 
-            if (current_act) |act| {
-                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, act);
-            }
+            if (current_act) |activation| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, activation);
             current_act = null;
             current_act_owned = false;
 
             var layer_input_reconstructed: ?*futhark.struct_futhark_f16_3d = null;
-            const rsf_inv_rc = futhark.futhark_entry_batch_rsf_inverse(
+            const rsf_inverse_result = futhark.futhark_entry_batch_rsf_inverse(
                 self.ctx.ctx,
                 &layer_input_reconstructed,
-                rsf_out_reconstructed,
+                rsf_output_reconstructed,
                 layer.weights_s.arr,
                 layer.weights_t.arr,
                 clip_min_bits,
                 clip_max_bits,
             );
-            if (rsf_out_reconstructed) |out| {
-                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, out);
-            }
-            rsf_out_reconstructed = null;
-            if (rsf_inv_rc != 0 or layer_input_reconstructed == null) {
-                const err_str = futhark.futhark_context_get_error(self.ctx.ctx);
-                if (err_str) |s| std.debug.print("[Futhark batch_rsf_inverse L{d} error] {s}\n", .{ lb, std.mem.span(s) });
-                if (layer_input_reconstructed) |inp| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, inp);
-                }
+            if (rsf_output_reconstructed) |output| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, output);
+            rsf_output_reconstructed = null;
+            if (rsf_inverse_result != 0 or layer_input_reconstructed == null) {
+                const error_string = futhark.futhark_context_get_error(self.ctx.ctx);
+                if (error_string) |message| std.debug.print("[Futhark batch_rsf_inverse L{d} error] {s}\n", .{ backward_layer, std.mem.span(message) });
+                if (layer_input_reconstructed) |input| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, input);
                 return AccelError.FutharkBackwardFailed;
             }
 
-            var oftb_grad: ?*futhark.struct_futhark_f16_3d = null;
-            const oftb_bwd_rc = futhark.futhark_entry_batch_oftb_backward(
+            var transformed_gradient: ?*futhark.struct_futhark_f16_3d = null;
+            const oftb_backward_result = futhark.futhark_entry_batch_oftb_backward(
                 self.ctx.ctx,
-                &oftb_grad,
+                &transformed_gradient,
                 grad_out,
             );
-            if (grad_out) |g| {
-                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, g);
-            }
+            if (grad_out) |gradient| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, gradient);
             grad_out = null;
-            if (oftb_bwd_rc != 0 or oftb_grad == null) {
-                if (oftb_grad) |g| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, g);
-                }
-                if (layer_input_reconstructed) |inp| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, inp);
-                }
+            if (oftb_backward_result != 0 or transformed_gradient == null) {
+                if (transformed_gradient) |gradient| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, gradient);
+                if (layer_input_reconstructed) |input| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, input);
                 return AccelError.FutharkBackwardFailed;
             }
 
-            var grad_tup: ?*futhark.struct_futhark_opaque_tup3_grad_full = null;
-            const bg_rc = futhark.futhark_entry_batch_gradients_full(
+            var gradient_tuple: ?*futhark.struct_futhark_opaque_tup3_grad_full = null;
+            const gradient_result = futhark.futhark_entry_batch_gradients_full(
                 self.ctx.ctx,
-                &grad_tup,
+                &gradient_tuple,
                 layer_input_reconstructed,
-                oftb_grad,
+                transformed_gradient,
                 layer.weights_s.arr,
                 layer.weights_t.arr,
                 clip_min_bits,
                 clip_max_bits,
             );
-            if (oftb_grad) |g| {
-                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, g);
-            }
-            oftb_grad = null;
-
-            if (bg_rc != 0 or grad_tup == null) {
-                const err_str = futhark.futhark_context_get_error(self.ctx.ctx);
-                if (err_str) |s| std.debug.print("[Futhark batch_gradients_full L{d} error] {s}\n", .{ lb, std.mem.span(s) });
-                if (layer_input_reconstructed) |inp| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, inp);
-                }
+            if (transformed_gradient) |gradient| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, gradient);
+            transformed_gradient = null;
+            if (gradient_result != 0 or gradient_tuple == null) {
+                const error_string = futhark.futhark_context_get_error(self.ctx.ctx);
+                if (error_string) |message| std.debug.print("[Futhark batch_gradients_full L{d} error] {s}\n", .{ backward_layer, std.mem.span(message) });
+                if (layer_input_reconstructed) |input| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, input);
                 return AccelError.FutharkBackwardFailed;
             }
 
-            var grad_ws: ?*futhark.struct_futhark_f16_2d = null;
-            var grad_wt: ?*futhark.struct_futhark_f16_2d = null;
-            var grad_in: ?*futhark.struct_futhark_f16_3d = null;
-
-            const proj0 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_0(self.ctx.ctx, &grad_ws, grad_tup);
-            const proj1 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_1(self.ctx.ctx, &grad_wt, grad_tup);
-            const proj2 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_2(self.ctx.ctx, &grad_in, grad_tup);
-            _ = futhark.futhark_free_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16(self.ctx.ctx, grad_tup);
-
-            if (proj0 != 0 or proj1 != 0 or proj2 != 0 or
-                grad_ws == null or grad_wt == null or grad_in == null)
-            {
-                if (grad_ws != null) _ = futhark.futhark_free_f16_2d(self.ctx.ctx, grad_ws);
-                if (grad_wt != null) _ = futhark.futhark_free_f16_2d(self.ctx.ctx, grad_wt);
-                if (grad_in != null) _ = futhark.futhark_free_f16_3d(self.ctx.ctx, grad_in);
-                if (layer_input_reconstructed) |inp| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, inp);
-                }
+            var gradient_weights_s: ?*futhark.struct_futhark_f16_2d = null;
+            var gradient_weights_t: ?*futhark.struct_futhark_f16_2d = null;
+            var gradient_input: ?*futhark.struct_futhark_f16_3d = null;
+            const projection_s = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_0(self.ctx.ctx, &gradient_weights_s, gradient_tuple);
+            const projection_t = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_1(self.ctx.ctx, &gradient_weights_t, gradient_tuple);
+            const projection_input = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_2(self.ctx.ctx, &gradient_input, gradient_tuple);
+            _ = futhark.futhark_free_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16(self.ctx.ctx, gradient_tuple);
+            if (projection_s != 0 or projection_t != 0 or projection_input != 0 or gradient_weights_s == null or gradient_weights_t == null or gradient_input == null) {
+                if (gradient_weights_s) |gradient| _ = futhark.futhark_free_f16_2d(self.ctx.ctx, gradient);
+                if (gradient_weights_t) |gradient| _ = futhark.futhark_free_f16_2d(self.ctx.ctx, gradient);
+                if (gradient_input) |gradient| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, gradient);
+                if (layer_input_reconstructed) |input| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, input);
                 return AccelError.FutharkBackwardFailed;
             }
 
             errdefer {
-                if (grad_ws) |g| {
-                    _ = futhark.futhark_free_f16_2d(self.ctx.ctx, g);
-                    grad_ws = null;
+                if (gradient_weights_s) |gradient| {
+                    _ = futhark.futhark_free_f16_2d(self.ctx.ctx, gradient);
+                    gradient_weights_s = null;
                 }
-                if (grad_wt) |g| {
-                    _ = futhark.futhark_free_f16_2d(self.ctx.ctx, g);
-                    grad_wt = null;
+                if (gradient_weights_t) |gradient| {
+                    _ = futhark.futhark_free_f16_2d(self.ctx.ctx, gradient);
+                    gradient_weights_t = null;
                 }
-                if (grad_in) |g| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, g);
-                    grad_in = null;
+                if (gradient_input) |gradient| {
+                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, gradient);
+                    gradient_input = null;
                 }
-                if (layer_input_reconstructed) |inp| {
-                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, inp);
+                if (layer_input_reconstructed) |input| {
+                    _ = futhark.futhark_free_f16_3d(self.ctx.ctx, input);
                     layer_input_reconstructed = null;
                 }
             }
 
-            try sfdUpdateMat(self, &layer.weights_s, &layer.velocity_s, grad_ws, lr_bits, momentum_bits);
-            try sfdUpdateMat(self, &layer.weights_t, &layer.velocity_t, grad_wt, lr_bits, momentum_bits);
+            try sfdUpdateMat(self, &layer.weights_s, &layer.velocity_s, gradient_weights_s, lr_bits, momentum_bits);
+            try sfdUpdateMat(self, &layer.weights_t, &layer.velocity_t, gradient_weights_t, lr_bits, momentum_bits);
+            _ = futhark.futhark_free_f16_2d(self.ctx.ctx, gradient_weights_s);
+            gradient_weights_s = null;
+            _ = futhark.futhark_free_f16_2d(self.ctx.ctx, gradient_weights_t);
+            gradient_weights_t = null;
 
-            _ = futhark.futhark_free_f16_2d(self.ctx.ctx, grad_ws);
-            grad_ws = null;
-            _ = futhark.futhark_free_f16_2d(self.ctx.ctx, grad_wt);
-            grad_wt = null;
-
-            grad_out = grad_in;
-            grad_in = null;
-
+            grad_out = gradient_input;
+            gradient_input = null;
             current_act = layer_input_reconstructed;
             current_act_owned = true;
             layer_input_reconstructed = null;
         }
 
-        if (out_input_grad) |out| {
-            if (grad_out) |g| {
-                out.* = FutharkArray3DF16{
-                    .arr = g,
-                    .dim0 = inputs.dim0,
-                    .dim1 = inputs.dim1,
-                    .dim2 = inputs.dim2,
-                };
-                grad_out = null;
-            } else {
-                out.* = FutharkArray3DF16{ .arr = null, .dim0 = 0, .dim1 = 0, .dim2 = 0 };
-            }
-        } else {
-            if (grad_out) |g| {
-                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, g);
-                grad_out = null;
-            }
-        }
-
         if (current_act_owned) {
-            if (current_act) |act| {
-                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, act);
+            if (current_act) |activation| {
+                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, activation);
                 current_act = null;
             }
             current_act_owned = false;
         }
 
-        return loss_f16;
+        const input_gradient_pointer = grad_out orelse return AccelError.FutharkBackwardFailed;
+        grad_out = null;
+        return TrainingStepResult{
+            .loss = loss,
+            .input_gradient = FutharkArray3DF16{
+                .arr = input_gradient_pointer,
+                .dim0 = inputs.dim0,
+                .dim1 = inputs.dim1,
+                .dim2 = inputs.dim2,
+            },
+        };
     }
 
     fn sfdUpdateMat(
@@ -1132,6 +1099,34 @@ pub const RSFAccelerator = struct {
         };
     }
 
+    pub fn scaleLayerMatrix(self: *Self, layer_idx: usize, kind: WeightKind, scale_factor: f16) AccelError!void {
+        if (!self.initialized or self.ctx.ctx == null) return AccelError.NullPointer;
+        const scale_f32: f32 = @floatCast(scale_factor);
+        if (!std.math.isFinite(scale_f32) or scale_f32 < 0.0) return AccelError.InvalidDimensions;
+        const layer = try self.layerPtr(layer_idx);
+        const matrix: *FutharkArray2DF16 = switch (kind) {
+            .weights_s => &layer.weights_s,
+            .weights_t => &layer.weights_t,
+            .velocity_s => &layer.velocity_s,
+            .velocity_t => &layer.velocity_t,
+        };
+        if (matrix.arr == null) return AccelError.NullPointer;
+        var scaled: ?*futhark.struct_futhark_f16_2d = null;
+        const result = futhark.futhark_entry_scale_matrix_f16(
+            self.ctx.ctx,
+            &scaled,
+            matrix.arr,
+            @bitCast(scale_factor),
+        );
+        if (result != 0 or scaled == null) {
+            if (scaled) |value| _ = futhark.futhark_free_f16_2d(self.ctx.ctx, value);
+            return AccelError.FutharkScaleWeightsFailed;
+        }
+        const old = matrix.arr;
+        matrix.arr = scaled;
+        _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old);
+    }
+
     fn readMatFlat(self: *Self, mat: *FutharkArray2DF16, allocator: std.mem.Allocator) AccelError![]f16 {
         const rows = try mat.values(&self.ctx, allocator);
         defer {
@@ -1156,7 +1151,11 @@ pub const RSFAccelerator = struct {
 
     pub fn setClipRange(self: *Self, clip_min_val: f16, clip_max_val: f16) AccelError!void {
         if (!self.initialized) return AccelError.NullPointer;
-        if (clip_min_val >= clip_max_val) return AccelError.InvalidDimensions;
+        const minimum: f32 = @floatCast(clip_min_val);
+        const maximum: f32 = @floatCast(clip_max_val);
+        if (!std.math.isFinite(minimum) or !std.math.isFinite(maximum)) return AccelError.InvalidDimensions;
+        if (minimum >= maximum or minimum < -20.0 or maximum > 20.0) return AccelError.InvalidDimensions;
+        if (gpu_enabled and (minimum != -5.0 or maximum != 5.0)) return AccelError.InvalidDimensions;
         self.clip_min = clip_min_val;
         self.clip_max = clip_max_val;
     }
@@ -1297,6 +1296,146 @@ pub const EmbeddingAccelerator = struct {
         self.grad_weight.free(self.ctx);
         self.weight.free(self.ctx);
         self.initialized = false;
+    }
+
+    pub fn forwardPadded(
+        self: *Self,
+        tokens: []const u32,
+        sequence_lengths: []const usize,
+        sequence_length: usize,
+    ) AccelError!FutharkArray3DF16 {
+        if (!self.initialized or self.ctx.ctx == null) return AccelError.NullPointer;
+        if (sequence_lengths.len == 0 or sequence_length == 0) return AccelError.InvalidDimensions;
+        const expected_tokens = std.math.mul(usize, sequence_lengths.len, sequence_length) catch return AccelError.InvalidDimensions;
+        if (tokens.len != expected_tokens) return AccelError.InvalidDimensions;
+
+        const token_i64s = std.heap.page_allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed;
+        defer std.heap.page_allocator.free(token_i64s);
+        for (tokens, 0..) |token, index| {
+            if (@as(usize, token) >= self.vocab_size) return AccelError.InvalidDimensions;
+            token_i64s[index] = @intCast(token);
+        }
+
+        const lengths_i64 = std.heap.page_allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed;
+        defer std.heap.page_allocator.free(lengths_i64);
+        for (sequence_lengths, 0..) |length, index| {
+            if (length > sequence_length) return AccelError.InvalidDimensions;
+            lengths_i64[index] = @intCast(length);
+        }
+
+        const positions_i64 = std.heap.page_allocator.alloc(i64, sequence_length) catch return AccelError.AllocationFailed;
+        defer std.heap.page_allocator.free(positions_i64);
+        for (positions_i64, 0..) |*position, index| {
+            position.* = @intCast(index);
+        }
+
+        var token_array = try FutharkArray1DI64.newFromSlice(self.ctx, token_i64s);
+        defer token_array.free(self.ctx);
+        var length_array = try FutharkArray1DI64.newFromSlice(self.ctx, lengths_i64);
+        defer length_array.free(self.ctx);
+        var position_array = try FutharkArray1DI64.newFromSlice(self.ctx, positions_i64);
+        defer position_array.free(self.ctx);
+
+        var output: ?*futhark.struct_futhark_f16_3d = null;
+        const result = futhark.futhark_entry_embedding_forward_padded(
+            self.ctx.ctx,
+            &output,
+            token_array.arr,
+            length_array.arr,
+            position_array.arr,
+            self.weight.arr,
+        );
+        if (result != 0 or output == null) {
+            if (output) |value| _ = futhark.futhark_free_f16_3d(self.ctx.ctx, value);
+            return AccelError.FutharkForwardFailed;
+        }
+        return FutharkArray3DF16{
+            .arr = output,
+            .dim0 = sequence_lengths.len,
+            .dim1 = sequence_length,
+            .dim2 = self.dim,
+        };
+    }
+
+    pub fn backwardPaddedAccumulate(
+        self: *Self,
+        tokens: []const u32,
+        sequence_lengths: []const usize,
+        gradient_output: *FutharkArray3DF16,
+        clip_norm: f32,
+    ) AccelError!void {
+        if (!self.initialized or self.ctx.ctx == null) return AccelError.NullPointer;
+        if (!std.math.isFinite(clip_norm) or clip_norm < 0.0) return AccelError.InvalidDimensions;
+        if (gradient_output.arr == null or gradient_output.dim2 != self.dim) return AccelError.InvalidDimensions;
+        if (sequence_lengths.len != gradient_output.dim0) return AccelError.InvalidDimensions;
+        const expected_tokens = std.math.mul(usize, gradient_output.dim0, gradient_output.dim1) catch return AccelError.InvalidDimensions;
+        if (tokens.len != expected_tokens) return AccelError.InvalidDimensions;
+
+        const token_i64s = std.heap.page_allocator.alloc(i64, tokens.len) catch return AccelError.AllocationFailed;
+        defer std.heap.page_allocator.free(token_i64s);
+        for (tokens, 0..) |token, index| {
+            if (@as(usize, token) >= self.vocab_size) return AccelError.InvalidDimensions;
+            token_i64s[index] = @intCast(token);
+        }
+
+        const lengths_i64 = std.heap.page_allocator.alloc(i64, sequence_lengths.len) catch return AccelError.AllocationFailed;
+        defer std.heap.page_allocator.free(lengths_i64);
+        for (sequence_lengths, 0..) |length, index| {
+            if (length > gradient_output.dim1) return AccelError.InvalidDimensions;
+            lengths_i64[index] = @intCast(length);
+        }
+
+        var token_array = try FutharkArray1DI64.newFromSlice(self.ctx, token_i64s);
+        defer token_array.free(self.ctx);
+        var length_array = try FutharkArray1DI64.newFromSlice(self.ctx, lengths_i64);
+        defer length_array.free(self.ctx);
+
+        var new_gradient: ?*futhark.struct_futhark_f16_2d = null;
+        const result = futhark.futhark_entry_embedding_backward_padded(
+            self.ctx.ctx,
+            &new_gradient,
+            token_array.arr,
+            length_array.arr,
+            gradient_output.arr,
+            self.grad_weight.arr,
+            clip_norm,
+        );
+        if (result != 0 or new_gradient == null) {
+            if (new_gradient) |value| _ = futhark.futhark_free_f16_2d(self.ctx.ctx, value);
+            return AccelError.FutharkBackwardFailed;
+        }
+        const old_gradient = self.grad_weight.arr;
+        self.grad_weight.arr = new_gradient;
+        _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old_gradient);
+    }
+
+    pub fn getGradientDevicePtr(self: *Self) AccelError!struct { ptr: *anyopaque, count: usize } {
+        if (!self.initialized or self.grad_weight.arr == null) return AccelError.NullPointer;
+        const count = std.math.mul(usize, self.vocab_size, self.dim) catch return AccelError.InvalidDimensions;
+        return .{
+            .ptr = try self.ctx.getDataPointer(&self.grad_weight),
+            .count = count,
+        };
+    }
+
+    pub fn scaleGradient(self: *Self, scale_factor: f16) AccelError!void {
+        if (!self.initialized or self.ctx.ctx == null or self.grad_weight.arr == null) return AccelError.NullPointer;
+        const scale_f32: f32 = @floatCast(scale_factor);
+        if (!std.math.isFinite(scale_f32) or scale_f32 < 0.0) return AccelError.InvalidDimensions;
+        var scaled: ?*futhark.struct_futhark_f16_2d = null;
+        const result = futhark.futhark_entry_scale_matrix_f16(
+            self.ctx.ctx,
+            &scaled,
+            self.grad_weight.arr,
+            @bitCast(scale_factor),
+        );
+        if (result != 0 or scaled == null) {
+            if (scaled) |value| _ = futhark.futhark_free_f16_2d(self.ctx.ctx, value);
+            return AccelError.FutharkScaleWeightsFailed;
+        }
+        const old = self.grad_weight.arr;
+        self.grad_weight.arr = scaled;
+        _ = futhark.futhark_free_f16_2d(self.ctx.ctx, old);
     }
 
     pub fn forward(self: *Self, tokens: []const u32) AccelError!FutharkArray2DF16 {

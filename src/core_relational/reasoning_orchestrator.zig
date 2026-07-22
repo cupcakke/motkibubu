@@ -266,9 +266,9 @@ pub const ReasoningOrchestrator = struct {
             .statistics = OrchestratorStatistics.init(),
             .phase_level_counts = StringHashMap(usize).init(allocator),
             .pattern_energy_index = AutoHashMap(PatternId, f64).init(allocator),
-            .fast_inner_steps = 50,
-            .slow_outer_steps = 10,
-            .hierarchical_depth = 3,
+            .fast_inner_steps = 5,
+            .slow_outer_steps = 2,
+            .hierarchical_depth = 2,
             .perturb_node_limit = 10,
             .update_edge_limit = 10,
             .transform_node_limit = 5,
@@ -983,12 +983,14 @@ pub const ReasoningOrchestrator = struct {
                 break;
             }
 
-            const meta_e = try self.executeMetaPhase();
-            if (std.math.isFinite(meta_e)) {
-                combined_sum += meta_e;
-                combined_count += 1;
-                if (meta_e < best_energy) {
-                    best_energy = meta_e;
+            if (max_cycles > 1) {
+                const meta_e = try self.executeMetaPhase();
+                if (std.math.isFinite(meta_e)) {
+                    combined_sum += meta_e;
+                    combined_count += 1;
+                    if (meta_e < best_energy) {
+                        best_energy = meta_e;
+                    }
                 }
             }
 
