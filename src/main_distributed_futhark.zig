@@ -1138,27 +1138,16 @@ pub fn main() !void {
     var graph_stage_error: ?anyerror = null;
 
     graph_construction: {
-        var graph_arena = std.heap.ArenaAllocator.init(allocator);
-        defer graph_arena.deinit();
+        if (coordinator.isRoot()) {
+            std.debug.print(
+                "[Rank {d}] Knowledge graph construction: encoding {d} samples (CPU)...\n",
+                .{ rank, samples.len },
+            );
+        }
 
-        const graph_allocator = graph_arena.allocator();
-        var chaos = core_relational.ChaosCoreKernel.init(graph_allocator);
-
-        var crev_pipeline = core_relational.CREVPipeline.init(
-            graph_allocator,
-            &chaos,
-        ) catch |err| {
-            graph_stage_error = err;
-            break :graph_construction;
-        };
-
+        var encoded: usize = 0;
         for (samples) |text| {
             if (text.len == 0) continue;
-
-            _ = crev_pipeline.processTextStream(text) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
 
             _ = trainer.nsir_graph.encodeInformation(
                 std.mem.sliceAsBytes(text),
@@ -1166,6 +1155,14 @@ pub fn main() !void {
                 graph_stage_error = err;
                 break :graph_construction;
             };
+
+            encoded += 1;
+            if (coordinator.isRoot() and encoded % 5000 == 0) {
+                std.debug.print(
+                    "[Rank {d}] Knowledge graph: {d}/{d} samples encoded\n",
+                    .{ rank, encoded, samples.len },
+                );
+            }
         }
 
         trainer.signal_engine.propagateStep() catch |err| {
