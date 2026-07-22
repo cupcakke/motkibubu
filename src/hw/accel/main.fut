@@ -22,40 +22,41 @@ entry rsf_backward [n][half] (input: [n][half*2]f16) (grad_output: [n][half*2]f1
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
   (clip_min: f16) (clip_max: f16)
   : ([half][half+1]f16, [half][half+1]f16) =
-  let d = half * 2
-  let zero_mat_ws = replicate half (replicate (half+1) (f16.i32 0))
-  let zero_mat_wt = replicate half (replicate (half+1) (f16.i32 0))
-  in loop (grad_ws, grad_wt) = (zero_mat_ws, zero_mat_wt) for i < n do
-    let row = input[i]
-    let g_row = grad_output[i]
+  let per_tok = map2 (\row g_row ->
     let x1 = row[0:half] :> [half]f16
-    let x2 = row[half:d] :> [half]f16
+    let x2 = row[half:half*2] :> [half]f16
     let pre_scale = map (\j ->
-      weights_s[j][half] f16.+ f16.sum (map2 (\w x -> w f16.* x) (weights_s[j][0:half] :> [half]f16) x2)
+      weights_s[j][half] f16.+ f16.sum (map2 (f16.*) (weights_s[j][0:half] :> [half]f16) x2)
     ) (iota half)
-    let scale = map (\ps ->
-      let clipped = f16.max clip_min (f16.min clip_max ps)
-      in f16.exp clipped
-    ) pre_scale
-    let y1 = map2 (\a b -> a f16.* b) x1 scale
+    let scale = map (\ps -> f16.exp (f16.max clip_min (f16.min clip_max ps))) pre_scale
+    let y1 = map2 (f16.*) x1 scale
     let dy1 = g_row[0:half] :> [half]f16
-    let dy2 = g_row[half:d] :> [half]f16
-    let grad_wt_batch = map (\j ->
-      map (\k -> if k < half then dy2[j] f16.* y1[k] else dy2[j]) (iota (half+1))
-    ) (iota half)
+    let dy2 = g_row[half:half*2] :> [half]f16
     let dy1_total = map2 (\dy1_j j ->
       dy1_j f16.+ f16.sum (map (\k -> weights_t[k][j] f16.* dy2[k]) (iota half))
     ) dy1 (iota half)
     let ds = map2 (\j ps ->
-      let in_range = ps f16.>= clip_min && ps f16.<= clip_max
-      in if in_range then dy1_total[j] f16.* y1[j] else (f16.i32 0)
+      if ps f16.>= clip_min && ps f16.<= clip_max
+      then dy1_total[j] f16.* y1[j]
+      else f16.i32 0
     ) (iota half) pre_scale
-    let grad_ws_batch = map (\j ->
-      map (\k -> if k < half then ds[j] f16.* x2[k] else ds[j]) (iota (half+1))
-    ) (iota half)
-    let new_grad_ws = map2 (map2 (\a b -> a f16.+ b)) grad_ws grad_ws_batch
-    let new_grad_wt = map2 (map2 (\a b -> a f16.+ b)) grad_wt grad_wt_batch
-    in (new_grad_ws, new_grad_wt)
+    in (ds, x2, dy2, y1)
+  ) input grad_output
+  let ds_all  = map (\(a,_,_,_) -> a) per_tok
+  let x2_all  = map (\(_,b,_,_) -> b) per_tok
+  let dy2_all = map (\(_,_,c,_) -> c) per_tok
+  let y1_all  = map (\(_,_,_,d) -> d) per_tok
+  let acc_ws = map (\j ->
+    let inner = map (\k -> f16.sum (map (\i -> ds_all[i][j] f16.* x2_all[i][k]) (iota n))) (iota half)
+    let bias  = f16.sum (map (\i -> ds_all[i][j]) (iota n))
+    in inner ++ [bias] :> [half+1]f16
+  ) (iota half)
+  let acc_wt = map (\j ->
+    let inner = map (\k -> f16.sum (map (\i -> dy2_all[i][j] f16.* y1_all[i][k]) (iota n))) (iota half)
+    let bias  = f16.sum (map (\i -> dy2_all[i][j]) (iota n))
+    in inner ++ [bias] :> [half+1]f16
+  ) (iota half)
+  in (acc_ws, acc_wt)
 
 entry sfd_update_mat [d][e] (weights: *[d][e]f16) (gradients: [d][e]f16) (learning_rate: f16) (momentum: f16) (velocity: *[d][e]f16) : (*[d][e]f16, *[d][e]f16) =
   let new_velocity = map2 (map2 (\v g -> momentum f16.* v f16.+ learning_rate f16.* g)) velocity gradients
@@ -100,46 +101,48 @@ entry batch_gradients [batch_size][seq_len][half] (inputs: [batch_size][seq_len]
 entry rsf_backward_full [n][half] (input: [n][half*2]f16) (grad_output: [n][half*2]f16)
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
   (clip_min: f16) (clip_max: f16)
-  : ([half][half+1]f16, [half][half+1]f16, [n][half*2]f16) =
-  let zero_mat_ws = replicate half (replicate (half+1) (f16.i32 0))
-  let zero_mat_wt = replicate half (replicate (half+1) (f16.i32 0))
-  let zero_g_in = replicate n (replicate (half*2) (f16.i32 0))
-  let (acc_ws, acc_wt, acc_g_in) =
-    loop (acc_ws, acc_wt, acc_g_in) = (zero_mat_ws, zero_mat_wt, zero_g_in) for i < n do
-      let row = input[i]
-      let g_row = grad_output[i]
-      let x1 = row[0:half] :> [half]f16
-      let x2 = row[half:half*2] :> [half]f16
-      let pre_scale = map (\j ->
-        weights_s[j][half] f16.+ f16.sum (map2 (\w x -> w f16.* x) (weights_s[j][0:half] :> [half]f16) x2)
-      ) (iota half)
-      let scale = map (\ps ->
-        let clipped = f16.max clip_min (f16.min clip_max ps)
-        in f16.exp clipped
-      ) pre_scale
-      let y1 = map2 (\a b -> a f16.* b) x1 scale
-      let dy1 = g_row[0:half] :> [half]f16
-      let dy2 = g_row[half:half*2] :> [half]f16
-      let dy1_total = map2 (\dy1_j j ->
-        dy1_j f16.+ f16.sum (map (\k -> weights_t[k][j] f16.* dy2[k]) (iota half))
-      ) dy1 (iota half)
-      let ds = map2 (\j ps ->
-        let in_range = ps f16.>= clip_min && ps f16.<= clip_max
-        in if in_range then dy1_total[j] f16.* y1[j] else (f16.i32 0)
-      ) (iota half) pre_scale
-      let grad_wt_tok = map (\j -> map (\k -> if k < half then dy2[j] f16.* y1[k] else dy2[j]) (iota (half+1))) (iota half)
-      let grad_ws_tok = map (\j -> map (\k -> if k < half then ds[j] f16.* x2[k] else ds[j]) (iota (half+1))) (iota half)
-      let dx1 = map2 (\g s -> g f16.* s) dy1_total scale
-      let dx2_from_ds = map (\k ->
-        f16.sum (map (\j -> ds[j] f16.* weights_s[j][k]) (iota half))
-      ) (iota half)
-      let dx2 = map2 (\a b -> a f16.+ b) dy2 dx2_from_ds
-      let grad_in_row = dx1 ++ dx2 :> [half*2]f16
-      let new_acc_ws = map2 (map2 (\a b -> a f16.+ b)) acc_ws grad_ws_tok
-      let new_acc_wt = map2 (map2 (\a b -> a f16.+ b)) acc_wt grad_wt_tok
-      let new_acc_g_in = acc_g_in with [i] = grad_in_row
-      in (new_acc_ws, new_acc_wt, new_acc_g_in)
-  in (acc_ws, acc_wt, acc_g_in)
+  : ([half][half+1]f16, [half][half+1]f16, *[n][half*2]f16) =
+  let per_tok = map2 (\row g_row ->
+    let x1 = row[0:half] :> [half]f16
+    let x2 = row[half:half*2] :> [half]f16
+    let pre_scale = map (\j ->
+      weights_s[j][half] f16.+ f16.sum (map2 (f16.*) (weights_s[j][0:half] :> [half]f16) x2)
+    ) (iota half)
+    let scale = map (\ps -> f16.exp (f16.max clip_min (f16.min clip_max ps))) pre_scale
+    let y1 = map2 (f16.*) x1 scale
+    let dy1 = g_row[0:half] :> [half]f16
+    let dy2 = g_row[half:half*2] :> [half]f16
+    let dy1_total = map2 (\dy1_j j ->
+      dy1_j f16.+ f16.sum (map (\k -> weights_t[k][j] f16.* dy2[k]) (iota half))
+    ) dy1 (iota half)
+    let ds = map2 (\j ps ->
+      if ps f16.>= clip_min && ps f16.<= clip_max
+      then dy1_total[j] f16.* y1[j]
+      else f16.i32 0
+    ) (iota half) pre_scale
+    let dx1 = map2 (f16.*) dy1_total scale
+    let dx2_from_ds = map (\k ->
+      f16.sum (map (\j -> ds[j] f16.* weights_s[j][k]) (iota half))
+    ) (iota half)
+    let dx2 = map2 (f16.+) dy2 dx2_from_ds
+    in (ds, x2, dy2, y1, dx1 ++ dx2 :> [half*2]f16)
+  ) input grad_output
+  let ds_all  = map (\(a,_,_,_,_) -> a) per_tok
+  let x2_all  = map (\(_,b,_,_,_) -> b) per_tok
+  let dy2_all = map (\(_,_,c,_,_) -> c) per_tok
+  let y1_all  = map (\(_,_,_,d,_) -> d) per_tok
+  let g_in    = map (\(_,_,_,_,e) -> e) per_tok
+  let acc_ws = map (\j ->
+    let inner = map (\k -> f16.sum (map (\i -> ds_all[i][j] f16.* x2_all[i][k]) (iota n))) (iota half)
+    let bias  = f16.sum (map (\i -> ds_all[i][j]) (iota n))
+    in inner ++ [bias] :> [half+1]f16
+  ) (iota half)
+  let acc_wt = map (\j ->
+    let inner = map (\k -> f16.sum (map (\i -> dy2_all[i][j] f16.* y1_all[i][k]) (iota n))) (iota half)
+    let bias  = f16.sum (map (\i -> dy2_all[i][j]) (iota n))
+    in inner ++ [bias] :> [half+1]f16
+  ) (iota half)
+  in (acc_ws, acc_wt, g_in)
 
 let rsf_inverse_flow [half] (y: [half*2]f16)
   (weights_s: [half][half+1]f16) (weights_t: [half][half+1]f16)
@@ -276,3 +279,29 @@ entry embedding_backward [n][vocab_size][dim] (tokens: [n]i64) (grad_output: [n]
 
 entry embedding_update [vocab_size][dim] (weight: *[vocab_size][dim]f16) (grad_weight: [vocab_size][dim]f16) (lr: f16) : *[vocab_size][dim]f16 =
   map2 (map2 (\w g -> w f16.- lr f16.* g)) weight grad_weight
+
+entry embedding_spectral_normalize [vocab_size][dim]
+  (weight: *[vocab_size][dim]f16)
+  (u: *[vocab_size]f32)
+  (v: *[dim]f32)
+  (power_iters: i64) : (*[vocab_size][dim]f16, *[vocab_size]f32, *[dim]f32) =
+  let wf32 : [vocab_size][dim]f32 = map (map f32.f16) weight
+  let wf32_T : [dim][vocab_size]f32 = transpose wf32
+  let (final_u, final_v) =
+    loop (ua, va) = (u, v) for k < power_iters do
+      let _ = k
+      let raw_v = map (\col -> f32.sum (map2 (*) col ua)) wf32_T
+      let v_norm = f32.sqrt (f32.sum (map (\x -> x * x) raw_v))
+      let v_safe = if v_norm < 1e-12f32 then 1.0f32 else v_norm
+      let nv = map (/ v_safe) raw_v
+      let raw_u = map (\row -> f32.sum (map2 (*) row nv)) wf32
+      let u_norm = f32.sqrt (f32.sum (map (\x -> x * x) raw_u))
+      let u_safe = if u_norm < 1e-12f32 then 1.0f32 else u_norm
+      let nu = map (/ u_safe) raw_u
+      in (nu, nv)
+  let sigma = f32.sum (map2 (\ui row -> ui * f32.sum (map2 (*) row final_v)) final_u wf32)
+  let out_weight =
+    if sigma > 1.0f32
+    then map (map (\w -> f16.f32 (w / sigma))) wf32
+    else map (map f16.f32) wf32
+  in (out_weight, final_u, final_v)

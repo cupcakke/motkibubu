@@ -7,7 +7,6 @@ const FutharkArray2DF16 = accel.FutharkArray2DF16;
 const FutharkArray1DF16 = accel.FutharkArray1DF16;
 const FutharkArray3DF16 = accel.FutharkArray3DF16;
 const PinnedMemory = accel.PinnedMemory;
-const LearnedEmbedding = @import("../core/learned_embedding.zig").LearnedEmbedding;
 const futhark = @import("../hw/accel/futhark_bindings.zig");
 const core_relational = @import("../core_relational/mod.zig");
 const CREVPipeline = core_relational.CREVPipeline;
@@ -381,7 +380,7 @@ pub const DistributedTrainerFuthark = struct {
     learning_rate: f32,
     momentum: f32,
     config: TrainerConfig,
-    embedding: ?LearnedEmbedding,
+    gpu_embedding: ?accel.EmbeddingAccelerator,
     crev_pipeline: CREVPipeline,
     crev_kernel: *ChaosCoreKernel,
     nsir_graph: *SelfSimilarRelationalGraph,
@@ -395,8 +394,8 @@ pub const DistributedTrainerFuthark = struct {
     fnds_manager: FNDSManager,
     vpu: VPU,
     spectral_normalizer: sfd.SpectralNormalizer,
-    spectral_u: ?[]f32,
-    spectral_v: ?[]f32,
+    gpu_spectral_u: ?accel.FutharkArray1DF32,
+    gpu_spectral_v: ?accel.FutharkArray1DF32,
     training_fnds_tree_id: ?[32]u8,
     training_fnds_index_id: ?[]u8,
     knowledge_fnds_tree_id: ?[32]u8,
@@ -480,14 +479,14 @@ pub const DistributedTrainerFuthark = struct {
         var accelerator_committed = false;
         errdefer if (!accelerator_committed) accelerator_ptr.deinit();
 
-        var embedding = try LearnedEmbedding.init(
-            allocator,
+        var gpu_embedding = try accel.EmbeddingAccelerator.init(
+            &accelerator_ptr.ctx,
             components.tokenizer.next_token_id,
             actual_model_dim,
             config.embedding_seed,
         );
-        var embedding_committed = false;
-        errdefer if (!embedding_committed) embedding.deinit();
+        var gpu_embedding_committed = false;
+        errdefer if (!gpu_embedding_committed) gpu_embedding.deinit();
 
         const crev_kernel_ptr = try allocator.create(ChaosCoreKernel);
         var crev_kernel_ptr_committed = false;
@@ -573,7 +572,7 @@ pub const DistributedTrainerFuthark = struct {
         tokenizer_transferred = true;
         accelerator_ptr_committed = true;
         accelerator_committed = true;
-        embedding_committed = true;
+        gpu_embedding_committed = true;
         crev_kernel_ptr_committed = true;
         crev_kernel_committed = true;
         crev_pipeline_committed = true;
@@ -604,7 +603,7 @@ pub const DistributedTrainerFuthark = struct {
             .learning_rate = config.learning_rate,
             .momentum = config.momentum,
             .config = config,
-            .embedding = embedding,
+            .gpu_embedding = gpu_embedding,
             .crev_pipeline = crev_pipeline,
             .crev_kernel = crev_kernel_ptr,
             .nsir_graph = nsir_graph_ptr,
@@ -618,8 +617,8 @@ pub const DistributedTrainerFuthark = struct {
             .fnds_manager = fnds_manager_inst,
             .vpu = vpu_inst,
             .spectral_normalizer = spectral_normalizer,
-            .spectral_u = null,
-            .spectral_v = null,
+            .gpu_spectral_u = null,
+            .gpu_spectral_v = null,
             .training_fnds_tree_id = null,
             .training_fnds_index_id = null,
             .knowledge_fnds_tree_id = null,
@@ -633,7 +632,7 @@ pub const DistributedTrainerFuthark = struct {
         trainer.verifyConfigConsistency(components.tokenizer.next_token_id) catch |err| {
             trainer.accelerator.deinit();
             allocator.destroy(trainer.accelerator);
-            trainer.embedding.?.deinit();
+            trainer.gpu_embedding.?.deinit();
             trainer.signal_engine.deinit();
             allocator.destroy(trainer.signal_engine);
             trainer.vpu.deinit();
@@ -683,10 +682,11 @@ pub const DistributedTrainerFuthark = struct {
     }
 
     fn resetSpectralState(self: *DistributedTrainerFuthark) void {
-        if (self.spectral_u) |u| self.allocator.free(u);
-        if (self.spectral_v) |v| self.allocator.free(v);
-        self.spectral_u = null;
-        self.spectral_v = null;
+        const ctx = &self.accelerator.ctx;
+        if (self.gpu_spectral_u) |*u| u.free(ctx);
+        if (self.gpu_spectral_v) |*v| v.free(ctx);
+        self.gpu_spectral_u = null;
+        self.gpu_spectral_v = null;
     }
 
     fn releaseTrainingFndsResources(self: *DistributedTrainerFuthark) void {
@@ -736,7 +736,7 @@ pub const DistributedTrainerFuthark = struct {
         self.crev_pipeline.deinit();
         self.crev_kernel.deinit();
         self.allocator.destroy(self.crev_kernel);
-        if (self.embedding) |*emb| emb.deinit();
+        if (self.gpu_embedding) |*emb| emb.deinit();
         self.accelerator.deinit();
         self.allocator.destroy(self.accelerator);
         self.tokenizer.deinit();
@@ -776,17 +776,17 @@ pub const DistributedTrainerFuthark = struct {
     }
 
     pub fn reinitEmbedding(self: *DistributedTrainerFuthark) !void {
-        var new_embedding = try LearnedEmbedding.init(
-            self.allocator,
+        var new_gpu_embedding = try accel.EmbeddingAccelerator.init(
+            &self.accelerator.ctx,
             self.tokenizer.next_token_id,
             self.model_dim,
             self.config.embedding_seed,
         );
-        errdefer new_embedding.deinit();
+        errdefer new_gpu_embedding.deinit();
 
         self.resetSpectralState();
-        if (self.embedding) |*old| old.deinit();
-        self.embedding = new_embedding;
+        if (self.gpu_embedding) |*old| old.deinit();
+        self.gpu_embedding = new_gpu_embedding;
         self.vocab_size = self.tokenizer.next_token_id;
     }
 
@@ -1692,49 +1692,58 @@ pub const DistributedTrainerFuthark = struct {
             real_sequence_lengths[i] = @min(token_list.items.len - 1, max_sequence_length);
         }
 
-        if (self.embedding) |*embedding| {
+        if (self.gpu_embedding) |*emb| {
+            const flat_size = try std.math.mul(usize, effective_batch_size, max_sequence_length);
+            const flat_input_tokens = try self.allocator.alloc(u32, flat_size);
+            defer self.allocator.free(flat_input_tokens);
+            const flat_target_tokens = try self.allocator.alloc(u32, flat_size);
+            defer self.allocator.free(flat_target_tokens);
+            @memset(flat_input_tokens, 0);
+            @memset(flat_target_tokens, 0);
+
             for (active_lists.items, 0..) |token_list, batch_index| {
                 const prediction_length = real_sequence_lengths[batch_index];
-                const input_tokens = token_list.items[0..prediction_length];
-
-                var embedding_tensor = try embedding.forward(self.allocator, input_tokens, prediction_length);
-                defer embedding_tensor.deinit();
-                if (embedding_tensor.shape.dims[0] < prediction_length) return TrainerError.InvalidEmbeddingShape;
-
-                var sequence_index: usize = 0;
-                while (sequence_index < prediction_length) : (sequence_index += 1) {
-                    const row_offset = try std.math.mul(usize, batch_index, max_sequence_length);
-                    const row_index = try std.math.add(usize, row_offset, sequence_index);
-                    const base_index = try std.math.mul(usize, row_index, self.model_dim);
-                    var column: usize = 0;
-                    while (column < self.model_dim) : (column += 1) {
-                        const source_index = try std.math.add(
-                            usize,
-                            try std.math.mul(usize, sequence_index, self.model_dim),
-                            column,
-                        );
-                        const destination_index = try std.math.add(usize, base_index, column);
-                        if (source_index >= embedding_tensor.data.len or destination_index >= input_data.len) return TrainerError.IndexOutOfBounds;
-                        input_data[destination_index] = try checkedF32ToF16(embedding_tensor.data[source_index]);
-                    }
-                    const next_token_raw: usize = @intCast(token_list.items[sequence_index + 1]);
-                    if (next_token_raw >= embedding.vocab_size) {
-                        std.debug.print("[Rank {d}] target token id {d} >= vocab_size {d}\n", .{ self.coordinator.rank, next_token_raw, embedding.vocab_size });
+                var seq_index: usize = 0;
+                while (seq_index < prediction_length) : (seq_index += 1) {
+                    const flat_idx = try std.math.add(
+                        usize,
+                        try std.math.mul(usize, batch_index, max_sequence_length),
+                        seq_index,
+                    );
+                    const tok = token_list.items[seq_index];
+                    const next_tok = token_list.items[seq_index + 1];
+                    if (@as(usize, tok) >= emb.vocab_size) {
+                        std.debug.print("[Rank {d}] input token {d} >= vocab_size {d}\n", .{ self.coordinator.rank, tok, emb.vocab_size });
                         return TrainerError.TokenIndexOutOfRange;
                     }
-                    var column2: usize = 0;
-                    while (column2 < self.model_dim) : (column2 += 1) {
-                        const weight_index = try std.math.add(
-                            usize,
-                            try std.math.mul(usize, next_token_raw, self.model_dim),
-                            column2,
-                        );
-                        const destination_index = try std.math.add(usize, base_index, column2);
-                        if (weight_index >= embedding.weight.data.len or destination_index >= target_data.len) return TrainerError.IndexOutOfBounds;
-                        target_data[destination_index] = try checkedF32ToF16(embedding.weight.data[weight_index]);
+                    if (@as(usize, next_tok) >= emb.vocab_size) {
+                        std.debug.print("[Rank {d}] target token {d} >= vocab_size {d}\n", .{ self.coordinator.rank, next_tok, emb.vocab_size });
+                        return TrainerError.TokenIndexOutOfRange;
                     }
+                    flat_input_tokens[flat_idx] = tok;
+                    flat_target_tokens[flat_idx] = next_tok;
                 }
             }
+
+            var input_emb = try emb.forward(flat_input_tokens);
+            defer input_emb.free(&self.accelerator.ctx);
+
+            const in_f16_buf = try self.allocator.alloc(f16, flat_size * self.model_dim);
+            defer self.allocator.free(in_f16_buf);
+            if (futhark.futhark_values_f16_2d(self.accelerator.ctx.ctx, input_emb.arr, @ptrCast(in_f16_buf.ptr)) != 0) return TrainerError.FutharkForwardFailed;
+            try self.accelerator.sync();
+            if (in_f16_buf.len != input_data.len) return TrainerError.IndexOutOfBounds;
+            @memcpy(input_data, in_f16_buf);
+
+            var target_emb = try emb.forward(flat_target_tokens);
+            defer target_emb.free(&self.accelerator.ctx);
+
+            const tgt_f16_buf = try self.allocator.alloc(f16, flat_size * self.model_dim);
+            defer self.allocator.free(tgt_f16_buf);
+            if (futhark.futhark_values_f16_2d(self.accelerator.ctx.ctx, target_emb.arr, @ptrCast(tgt_f16_buf.ptr)) != 0) return TrainerError.FutharkForwardFailed;
+            try self.accelerator.sync();
+            if (tgt_f16_buf.len != target_data.len) return TrainerError.IndexOutOfBounds;
+            @memcpy(target_data, tgt_f16_buf);
         } else {
             for (active_lists.items, 0..) |token_list, batch_index| {
                 const prediction_length = real_sequence_lengths[batch_index];
@@ -1783,7 +1792,7 @@ pub const DistributedTrainerFuthark = struct {
         );
         defer targets.free(&self.accelerator.ctx);
 
-        if (self.embedding != null) {
+        if (self.gpu_embedding != null) {
             try self.propagateEmbeddingGradients(
                 &inputs,
                 &targets,
@@ -2142,20 +2151,26 @@ pub const DistributedTrainerFuthark = struct {
             try writeF32(writer, clip_min_f32);
             try writeF32(writer, clip_max_f32);
 
-            if (self.embedding) |*embedding| {
+            if (self.gpu_embedding) |*emb| {
                 try writer.writeByte(1);
-                try writer.writeInt(u64, @as(u64, embedding.vocab_size), .little);
-                try writer.writeInt(u64, @as(u64, embedding.dim), .little);
-                try writer.writeInt(u64, @as(u64, embedding.weight.data.len), .little);
-                for (embedding.weight.data) |w| {
-                    if (!std.math.isFinite(w)) return TrainerError.InvalidEmbeddingWeight;
-                    _ = try checkedF32ToF16(w);
-                    try writeF32(writer, w);
+                try writer.writeInt(u64, @as(u64, emb.vocab_size), .little);
+                try writer.writeInt(u64, @as(u64, emb.dim), .little);
+                const total_elements = emb.vocab_size * emb.dim;
+                const weight_f16_save = try self.allocator.alloc(f16, total_elements);
+                defer self.allocator.free(weight_f16_save);
+                if (futhark.futhark_values_f16_2d(self.accelerator.ctx.ctx, emb.weight.arr, @ptrCast(weight_f16_save.ptr)) != 0) return TrainerError.CheckpointSaveFailed;
+                try self.accelerator.sync();
+                try writer.writeInt(u64, @as(u64, total_elements), .little);
+                for (weight_f16_save) |w| {
+                    const wf32: f32 = @floatCast(w);
+                    if (!std.math.isFinite(wf32)) return TrainerError.InvalidEmbeddingWeight;
+                    _ = try checkedF32ToF16(wf32);
+                    try writeF32(writer, wf32);
                 }
-                try writer.writeInt(u64, @as(u64, embedding.velocity.data.len), .little);
-                for (embedding.velocity.data) |v| {
-                    if (!std.math.isFinite(v)) return TrainerError.InvalidEmbeddingWeight;
-                    try writeF32(writer, v);
+                try writer.writeInt(u64, @as(u64, total_elements), .little);
+                var zi: usize = 0;
+                while (zi < total_elements) : (zi += 1) {
+                    try writeF32(writer, 0.0);
                 }
             } else {
                 try writer.writeByte(0);
@@ -2334,11 +2349,11 @@ pub const DistributedTrainerFuthark = struct {
         const has_embedding = try reader.readByte();
         if (has_embedding > 1) return TrainerError.InvalidCheckpointEmbeddingFlag;
 
-        var loaded_embedding: ?LearnedEmbedding = null;
-        var loaded_embedding_committed = false;
-        errdefer if (!loaded_embedding_committed) {
-            if (loaded_embedding) |*emb| emb.deinit();
-        };
+        var pending_emb_weight: ?[]f16 = null;
+        var pending_emb_vocab: usize = 0;
+        var pending_emb_dim: usize = 0;
+        defer if (pending_emb_weight) |w| self.allocator.free(w);
+
         if (has_embedding == 1) {
             const embedding_vocab_u64 = try reader.readInt(u64, .little);
             const embedding_dim_u64 = try reader.readInt(u64, .little);
@@ -2349,27 +2364,31 @@ pub const DistributedTrainerFuthark = struct {
             if (embedding_vocab > self.config.max_distributed_integer) return TrainerError.VocabSizeMismatch;
             if (self.vocab_size > self.model_dim and has_embedding == 0) return TrainerError.TokenIndexOutOfRange;
 
-            var new_embedding = try LearnedEmbedding.init(self.allocator, embedding_vocab, embedding_dim, self.config.embedding_seed);
-            errdefer new_embedding.deinit();
-
+            const total_w = embedding_vocab * embedding_dim;
             const w_len_u64 = try reader.readInt(u64, .little);
             const w_len = std.math.cast(usize, w_len_u64) orelse return TrainerError.InvalidEmbeddingShape;
-            if (w_len != new_embedding.weight.data.len) return TrainerError.InvalidEmbeddingShape;
-            for (new_embedding.weight.data) |*value| {
+            if (w_len != total_w) return TrainerError.InvalidEmbeddingShape;
+            const weight_buf = try self.allocator.alloc(f16, w_len);
+            var weight_buf_committed = false;
+            errdefer if (!weight_buf_committed) self.allocator.free(weight_buf);
+            for (weight_buf) |*value| {
                 const v = try readF32(reader);
                 if (!std.math.isFinite(v)) return TrainerError.InvalidEmbeddingWeight;
                 if (v < -65504.0 or v > 65504.0) return TrainerError.InvalidEmbeddingWeight;
-                value.* = v;
+                value.* = @floatCast(v);
             }
             const vel_len_u64 = try reader.readInt(u64, .little);
             const vel_len = std.math.cast(usize, vel_len_u64) orelse return TrainerError.InvalidEmbeddingShape;
-            if (vel_len != new_embedding.velocity.data.len) return TrainerError.InvalidEmbeddingShape;
-            for (new_embedding.velocity.data) |*value| {
+            if (vel_len != total_w) return TrainerError.InvalidEmbeddingShape;
+            var vel_idx: usize = 0;
+            while (vel_idx < vel_len) : (vel_idx += 1) {
                 const v = try readF32(reader);
                 if (!std.math.isFinite(v)) return TrainerError.InvalidEmbeddingWeight;
-                value.* = v;
             }
-            loaded_embedding = new_embedding;
+            pending_emb_weight = weight_buf;
+            pending_emb_vocab = embedding_vocab;
+            pending_emb_dim = embedding_dim;
+            weight_buf_committed = true;
         }
 
         var loaded_nonce: [32]u8 = undefined;
@@ -2419,9 +2438,7 @@ pub const DistributedTrainerFuthark = struct {
         errdefer if (!new_tokenizer_committed) new_tokenizer.deinit();
         try new_tokenizer.loadVocab(tokenizer_tmp);
         if (new_tokenizer.next_token_id != saved_vocab_size) return TrainerError.VocabSizeMismatch;
-        if (loaded_embedding) |emb_val| {
-            if (emb_val.vocab_size != new_tokenizer.next_token_id) return TrainerError.VocabSizeMismatch;
-        }
+        if (pending_emb_weight != null and pending_emb_vocab != new_tokenizer.next_token_id) return TrainerError.VocabSizeMismatch;
 
         var new_accelerator_ptr = try self.allocator.create(RSFAccelerator);
         var new_accelerator_ptr_committed = false;
@@ -2438,6 +2455,20 @@ pub const DistributedTrainerFuthark = struct {
         }
         try new_accelerator_ptr.setClipRange(clip_min, clip_max);
         try new_accelerator_ptr.sync();
+
+        var loaded_gpu_embedding: ?accel.EmbeddingAccelerator = null;
+        var loaded_gpu_embedding_committed = false;
+        errdefer if (!loaded_gpu_embedding_committed) {
+            if (loaded_gpu_embedding) |*emb| emb.deinit();
+        };
+        if (pending_emb_weight) |wf16| {
+            loaded_gpu_embedding = try accel.EmbeddingAccelerator.initWithWeights(
+                &new_accelerator_ptr.ctx,
+                pending_emb_vocab,
+                pending_emb_dim,
+                wf16,
+            );
+        }
 
         var new_signal_engine_ptr = try self.allocator.create(SignalPropagationEngine);
         var new_signal_engine_ptr_committed = false;
@@ -2456,9 +2487,9 @@ pub const DistributedTrainerFuthark = struct {
         new_signal_engine_ptr_committed = true;
         new_signal_engine_committed = true;
 
-        if (self.embedding) |*old_emb| old_emb.deinit();
-        self.embedding = loaded_embedding;
-        loaded_embedding_committed = true;
+        if (self.gpu_embedding) |*old_emb| old_emb.deinit();
+        self.gpu_embedding = loaded_gpu_embedding;
+        loaded_gpu_embedding_committed = true;
 
         self.accelerator.deinit();
         self.allocator.destroy(self.accelerator);
@@ -2744,62 +2775,59 @@ pub const DistributedTrainerFuthark = struct {
             }
         }
 
-        if (self.embedding) |*embedding| {
+        if (self.gpu_embedding) |*emb| {
             if (packed_tokens.items.len > 0) {
-                embedding.backward(packed_tokens.items, packed_gradients.items, 0);
-            }
+                const packed_grad_f16 = try self.allocator.alloc(f16, packed_gradients.items.len);
+                defer self.allocator.free(packed_grad_f16);
+                for (packed_gradients.items, 0..) |g, gi| packed_grad_f16[gi] = @floatCast(g);
 
-            if (self.coordinator.world_size > 1) {
-                const gradient_bytes = try std.math.mul(usize, embedding.grad.data.len, @sizeOf(f32));
-                if (gradient_bytes > 0) {
-                    const device_gradient = try self.coordinator.allocDeviceMemory(gradient_bytes);
-                    defer self.coordinator.freeDeviceMemory(device_gradient);
-                    try self.coordinator.copyHostToDevice(device_gradient, std.mem.sliceAsBytes(embedding.grad.data), gradient_bytes);
+                var grad_arr = try accel.FutharkArray2DF16.newFromFlat(
+                    &self.accelerator.ctx,
+                    packed_grad_f16,
+                    packed_tokens.items.len,
+                    self.model_dim,
+                );
+                defer grad_arr.free(&self.accelerator.ctx);
+
+                if (self.coordinator.world_size > 1) {
+                    try emb.backwardAccumulate(packed_tokens.items, &grad_arr);
+                    try self.accelerator.sync();
+
+                    const grad_flat_f16 = try emb.readGradFlat(self.allocator);
+                    defer self.allocator.free(grad_flat_f16);
+                    const grad_flat_f32 = try self.allocator.alloc(f32, grad_flat_f16.len);
+                    defer self.allocator.free(grad_flat_f32);
+                    for (grad_flat_f16, 0..) |g, gi| grad_flat_f32[gi] = @floatCast(g);
+
                     const global_token_count_for_avg = try self.allReduceSumU64(local_token_count);
                     if (global_token_count_for_avg == 0) {
-                        try self.coordinator.allReduceFloat32Avg(device_gradient, device_gradient, embedding.grad.data.len);
+                        try self.allReduceFloat32Values(grad_flat_f32);
                     } else {
                         const local_weight: f32 = @floatCast(@as(f64, @floatFromInt(local_token_count)) / @as(f64, @floatFromInt(global_token_count_for_avg)));
-                        for (embedding.grad.data) |*g| g.* *= local_weight;
-                        try self.coordinator.copyHostToDevice(device_gradient, std.mem.sliceAsBytes(embedding.grad.data), gradient_bytes);
-                        try self.coordinator.allReduceFloat32(device_gradient, device_gradient, embedding.grad.data.len);
+                        for (grad_flat_f32) |*g| g.* *= local_weight;
+                        try self.allReduceFloat32Values(grad_flat_f32);
                     }
-                    try self.coordinator.copyDeviceToHost(std.mem.sliceAsBytes(embedding.grad.data), device_gradient, gradient_bytes);
-                    try self.coordinator.synchronize();
-                }
-            }
 
-            var real_token_set = std.AutoHashMap(u32, void).init(self.allocator);
-            defer real_token_set.deinit();
-            for (packed_tokens.items) |tok| try real_token_set.put(tok, {});
+                    const reduced_grad_f16 = try self.allocator.alloc(f16, grad_flat_f32.len);
+                    defer self.allocator.free(reduced_grad_f16);
+                    for (grad_flat_f32, 0..) |g, gi| reduced_grad_f16[gi] = @floatCast(g);
+                    try emb.setGradFromFlat(reduced_grad_f16);
+                } else {
+                    try emb.backwardAccumulate(packed_tokens.items, &grad_arr);
+                    try self.accelerator.sync();
+                }
 
-            {
-                var it = real_token_set.keyIterator();
-                while (it.next()) |tok_ptr| {
-                    const t = @min(@as(usize, tok_ptr.*), embedding.vocab_size - 1);
-                    var c: usize = 0;
-                    while (c < embedding.dim) : (c += 1) {
-                        const idx = t * embedding.dim + c;
-                        embedding.velocity.data[idx] = self.momentum * embedding.velocity.data[idx] + embedding.grad.data[idx];
-                        embedding.weight.data[idx] -= self.learning_rate * embedding.velocity.data[idx];
-                    }
-                }
-            }
-            {
-                var it = real_token_set.keyIterator();
-                while (it.next()) |tok_ptr| {
-                    const t = @min(@as(usize, tok_ptr.*), embedding.vocab_size - 1);
-                    const row_start = t * embedding.dim;
-                    const row_end = row_start + embedding.dim;
-                    if (row_end <= embedding.grad.data.len) {
-                        @memset(embedding.grad.data[row_start..row_end], 0.0);
-                    }
-                }
+                const eff_lr = self.learning_rate * self.vpu_lr_scale;
+                const eff_lr_clamped: f32 = if (eff_lr > 65504.0) 65504.0 else if (eff_lr <= 0.0) self.learning_rate else eff_lr;
+                const lr_f16 = try checkedF32ToF16(eff_lr_clamped);
+                try emb.applyUpdate(lr_f16);
+                try self.accelerator.sync();
             }
         }
 
         if (self.config.spectral_iterations > 0) {
-            const emb_ref = if (self.embedding) |*e| e else return;
+            if (self.gpu_embedding == null) return;
+            const emb_ref = &self.gpu_embedding.?;
             const emb_size = emb_ref.vocab_size *% emb_ref.dim;
             const spectral_stride: u64 = if (emb_size > 10_000_000) 100 else 10;
             if (self.global_step % spectral_stride == 0) {
@@ -2813,113 +2841,84 @@ pub const DistributedTrainerFuthark = struct {
         rows: usize,
         columns: usize,
     ) !void {
-        if (self.spectral_u) |u| {
-            if (self.spectral_v) |v| {
+        if (self.gpu_spectral_u) |u| {
+            if (self.gpu_spectral_v) |v| {
                 if (u.len == rows and v.len == columns) return;
             }
         }
 
         self.resetSpectralState();
-        const u = try self.allocator.alloc(f32, rows);
-        errdefer self.allocator.free(u);
-        const v = try self.allocator.alloc(f32, columns);
-        errdefer self.allocator.free(v);
+
+        const u_cpu = try self.allocator.alloc(f32, rows);
+        defer self.allocator.free(u_cpu);
+        const v_cpu = try self.allocator.alloc(f32, columns);
+        defer self.allocator.free(v_cpu);
 
         var norm_squared: f64 = 0.0;
-        for (u) |*value| {
+        for (u_cpu) |*value| {
             value.* = std.crypto.random.float(f32) - 0.5;
             norm_squared += @as(f64, value.*) * @as(f64, value.*);
         }
         const norm = @sqrt(norm_squared);
         if (!std.math.isFinite(norm) or norm <= 1e-12) return TrainerError.InvalidSpectralState;
         const inverse_norm: f32 = @floatCast(1.0 / norm);
-        for (u) |*value| value.* *= inverse_norm;
-        @memset(v, 0.0);
+        for (u_cpu) |*value| value.* *= inverse_norm;
+        @memset(v_cpu, 0.0);
 
-        self.spectral_u = u;
-        self.spectral_v = v;
+        const ctx = &self.accelerator.ctx;
+        var new_u = try accel.FutharkArray1DF32.newFromSlice(ctx, u_cpu);
+        errdefer new_u.free(ctx);
+        var new_v = try accel.FutharkArray1DF32.newFromSlice(ctx, v_cpu);
+
+        self.gpu_spectral_u = new_u;
+        self.gpu_spectral_v = new_v;
     }
 
     fn applyEmbeddingSpectralNormalization(self: *DistributedTrainerFuthark) !void {
-        if (self.embedding == null) return;
-        const embedding = &self.embedding.?;
-        const rows = embedding.vocab_size;
-        const columns = embedding.dim;
+        if (self.gpu_embedding == null) return;
+        const emb = &self.gpu_embedding.?;
+        const rows = emb.vocab_size;
+        const columns = emb.dim;
         if (rows == 0 or columns == 0 or self.spectral_normalizer.power_iterations == 0) return;
 
         try self.ensureSpectralState(rows, columns);
-        const u = self.spectral_u.?;
-        const v = self.spectral_v.?;
+        const u_ptr = &self.gpu_spectral_u.?;
+        const v_ptr = &self.gpu_spectral_v.?;
 
         if (self.coordinator.world_size > 1) {
-            try self.allReduceFloat32Values(u);
+            const u_vals = try u_ptr.valuesSlice(&self.accelerator.ctx, self.allocator);
+            defer self.allocator.free(u_vals);
+            try self.allReduceFloat32Values(u_vals);
             var u_sum_norm: f64 = 0.0;
-            for (u) |val| u_sum_norm += @as(f64, val) * @as(f64, val);
+            for (u_vals) |val| u_sum_norm += @as(f64, val) * @as(f64, val);
             const u_norm = @sqrt(u_sum_norm);
             if (!std.math.isFinite(u_norm) or u_norm <= 1e-12) return TrainerError.InvalidSpectralState;
             const inv_u_norm: f32 = @floatCast(1.0 / u_norm);
-            for (u) |*val| val.* *= inv_u_norm;
+            for (u_vals) |*val| val.* *= inv_u_norm;
+            const ctx = &self.accelerator.ctx;
+            var replaced_u = try accel.FutharkArray1DF32.newFromSlice(ctx, u_vals);
+            u_ptr.free(ctx);
+            self.gpu_spectral_u = replaced_u;
         }
 
-        var iteration: usize = 0;
-        while (iteration < self.spectral_normalizer.power_iterations) : (iteration += 1) {
-            @memset(v, 0.0);
-            var row: usize = 0;
-            while (row < rows) : (row += 1) {
-                var column: usize = 0;
-                while (column < columns) : (column += 1) {
-                    v[column] += embedding.weight.data[row * columns + column] * u[row];
-                }
-            }
-            var v_norm_squared: f64 = 0.0;
-            for (v) |value| v_norm_squared += @as(f64, value) * @as(f64, value);
-            const v_norm = @sqrt(v_norm_squared);
-            if (!std.math.isFinite(v_norm) or v_norm <= 1e-12) return TrainerError.InvalidSpectralState;
-            const inverse_v_norm: f32 = @floatCast(1.0 / v_norm);
-            for (v) |*value| value.* *= inverse_v_norm;
-
-            @memset(u, 0.0);
-            row = 0;
-            while (row < rows) : (row += 1) {
-                var column: usize = 0;
-                while (column < columns) : (column += 1) {
-                    u[row] += embedding.weight.data[row * columns + column] * v[column];
-                }
-            }
-            var u_norm_squared: f64 = 0.0;
-            for (u) |value| u_norm_squared += @as(f64, value) * @as(f64, value);
-            const u_norm = @sqrt(u_norm_squared);
-            if (!std.math.isFinite(u_norm) or u_norm <= 1e-12) return TrainerError.InvalidSpectralState;
-            const inverse_u_norm: f32 = @floatCast(1.0 / u_norm);
-            for (u) |*value| value.* *= inverse_u_norm;
-        }
-
-        var sigma: f64 = 0.0;
-        var row: usize = 0;
-        while (row < rows) : (row += 1) {
-            var product: f64 = 0.0;
-            var column: usize = 0;
-            while (column < columns) : (column += 1) {
-                product += @as(f64, embedding.weight.data[row * columns + column]) * @as(f64, v[column]);
-            }
-            sigma += product * @as(f64, u[row]);
-        }
-        if (!std.math.isFinite(sigma) or sigma <= 0.0) return TrainerError.InvalidSpectralState;
-        if (sigma > 1.0) {
-            const scale: f32 = @floatCast(1.0 / sigma);
-            for (embedding.weight.data) |*weight| weight.* *= scale;
-            for (embedding.velocity.data) |*vel| vel.* *= scale;
-        }
+        try emb.spectralNormalize(u_ptr, v_ptr, self.spectral_normalizer.power_iterations);
+        try self.accelerator.sync();
 
         if (self.coordinator.world_size > 1) {
-            try self.allReduceFloat32ValuesAvg(u);
+            const u_post = try u_ptr.valuesSlice(&self.accelerator.ctx, self.allocator);
+            defer self.allocator.free(u_post);
+            try self.allReduceFloat32ValuesAvg(u_post);
             var u_post_norm: f64 = 0.0;
-            for (u) |val| u_post_norm += @as(f64, val) * @as(f64, val);
+            for (u_post) |val| u_post_norm += @as(f64, val) * @as(f64, val);
             const u_pn = @sqrt(u_post_norm);
             if (std.math.isFinite(u_pn) and u_pn > 1e-12) {
                 const inv_pn: f32 = @floatCast(1.0 / u_pn);
-                for (u) |*val| val.* *= inv_pn;
+                for (u_post) |*val| val.* *= inv_pn;
             }
+            const ctx = &self.accelerator.ctx;
+            var replaced_u2 = try accel.FutharkArray1DF32.newFromSlice(ctx, u_post);
+            u_ptr.free(ctx);
+            self.gpu_spectral_u = replaced_u2;
         }
     }
 
