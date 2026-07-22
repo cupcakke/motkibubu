@@ -1370,7 +1370,7 @@ pub const SelfSimilarRelationalGraph = struct {
                 Complex(f64).init(@floatCast(re_b[i]), @floatCast(im_b[i])),
             );
             q.normalizeInPlace();
-            var node = try Node.init(self.allocator, &id_bufs[i], &id_bufs[i], q, 0.0);
+            const node = try Node.init(self.allocator, &id_bufs[i], &id_bufs[i], q, 0.0);
             try self.addNode(node);
         }
 
