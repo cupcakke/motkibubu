@@ -1792,26 +1792,29 @@ pub const DistributedTrainerFuthark = struct {
         );
         defer targets.free(&self.accelerator.ctx);
 
-        if (self.gpu_embedding != null) {
-            try self.propagateEmbeddingGradients(
-                &inputs,
-                &targets,
-                active_lists.items,
-                real_sequence_lengths,
-                effective_batch_size,
-                max_sequence_length,
-                local_token_count,
-            );
-        }
-
         const effective_lr = self.learning_rate * self.vpu_lr_scale;
         const effective_lr_clamped: f32 = if (effective_lr > 65504.0) 65504.0 else if (effective_lr <= 0.0) self.learning_rate else effective_lr;
         const learning_rate_f16 = try checkedF32ToF16(effective_lr_clamped);
         const momentum_f16 = try checkedF32ToF16(self.momentum);
 
+        const want_input_grad = self.gpu_embedding != null;
+
         if (self.coordinator.world_size <= 1) {
-            const loss_f16 = try self.accelerator.trainingStep(&inputs, &targets, learning_rate_f16, momentum_f16);
+            var input_grad_single: FutharkArray3DF16 = .{ .arr = null, .dim0 = 0, .dim1 = 0, .dim2 = 0 };
+            var input_grad_single_owned = false;
+            defer if (input_grad_single_owned) input_grad_single.free(&self.accelerator.ctx);
+            const loss_f16 = try self.accelerator.trainingStep(&inputs, &targets, learning_rate_f16, momentum_f16, if (want_input_grad) &input_grad_single else null);
+            if (want_input_grad and input_grad_single.arr != null) input_grad_single_owned = true;
             try self.accelerator.sync();
+            if (want_input_grad and input_grad_single.arr != null) {
+                try self.applyEmbeddingGradientsFromGrad(
+                    &input_grad_single,
+                    active_lists.items,
+                    real_sequence_lengths,
+                    max_sequence_length,
+                    local_token_count,
+                );
+            }
             if (self.global_step % self.config.relational_pass_interval == 0) {
                 self.runCoreRelationalPass(active_lists.items) catch |err| {
                     std.debug.print("[Rank {d}] WARN: runCoreRelationalPass failed: {}\n", .{ self.coordinator.rank, err });
@@ -1828,8 +1831,21 @@ pub const DistributedTrainerFuthark = struct {
         const snapshots = try self.captureLayerSnapshots();
         defer self.freeLayerSnapshots(snapshots);
 
-        const local_loss_f16 = try self.accelerator.trainingStep(&inputs, &targets, learning_rate_f16, momentum_f16);
+        var input_grad_multi: FutharkArray3DF16 = .{ .arr = null, .dim0 = 0, .dim1 = 0, .dim2 = 0 };
+        var input_grad_multi_owned = false;
+        defer if (input_grad_multi_owned) input_grad_multi.free(&self.accelerator.ctx);
+        const local_loss_f16 = try self.accelerator.trainingStep(&inputs, &targets, learning_rate_f16, momentum_f16, if (want_input_grad) &input_grad_multi else null);
+        if (want_input_grad and input_grad_multi.arr != null) input_grad_multi_owned = true;
         try self.accelerator.sync();
+        if (want_input_grad and input_grad_multi.arr != null) {
+            try self.applyEmbeddingGradientsFromGrad(
+                &input_grad_multi,
+                active_lists.items,
+                real_sequence_lengths,
+                max_sequence_length,
+                local_token_count,
+            );
+        }
         const local_loss: f32 = @floatCast(local_loss_f16);
         if (!std.math.isFinite(local_loss)) return TrainerError.InvalidLoss;
 
@@ -2567,202 +2583,65 @@ pub const DistributedTrainerFuthark = struct {
         if (arr) |a| _ = futhark.futhark_free_f16_3d(fctx, a);
     }
 
-    fn propagateEmbeddingGradients(
+    fn applyEmbeddingGradientsFromGrad(
         self: *DistributedTrainerFuthark,
-        inputs: *FutharkArray3DF16,
-        targets: *FutharkArray3DF16,
+        input_grad: *FutharkArray3DF16,
         token_items: []const std.ArrayList(u32),
         real_sequence_lengths: []const usize,
-        effective_batch_size: usize,
         max_sequence_length: usize,
         local_token_count: u64,
     ) !void {
+        if (local_token_count == 0) return;
+
         const futhark_context = self.accelerator.ctx.ctx orelse return TrainerError.FutharkContextUnavailable;
-        const clip_min: u16 = @bitCast(self.accelerator.clip_min);
-        const clip_max: u16 = @bitCast(self.accelerator.clip_max);
 
-        const cached_activations = try self.allocator.alloc(?*futhark.struct_futhark_f16_3d, self.num_layers + 1);
-        defer {
-            var ci: usize = 1;
-            while (ci <= self.num_layers) : (ci += 1) {
-                if (cached_activations[ci]) |act| freeFuthark3D(futhark_context, act);
-            }
-            self.allocator.free(cached_activations);
-        }
-        @memset(cached_activations, null);
-        cached_activations[0] = inputs.arr;
-        {
-            var li: usize = 0;
-            var cur: ?*futhark.struct_futhark_f16_3d = inputs.arr;
-            while (li < self.num_layers) : (li += 1) {
-                var rsf_out: ?*futhark.struct_futhark_f16_3d = null;
-                const fwd_rc = futhark.futhark_entry_batch_forward(
-                    futhark_context,
-                    &rsf_out,
-                    cur,
-                    self.accelerator.layers[li].weights_s.arr,
-                    self.accelerator.layers[li].weights_t.arr,
-                    clip_min,
-                    clip_max,
-                );
-                if (fwd_rc != 0 or rsf_out == null) {
-                    if (rsf_out) |o| freeFuthark3D(futhark_context, o);
-                    return TrainerError.FutharkForwardFailed;
-                }
-                var oftb_out: ?*futhark.struct_futhark_f16_3d = null;
-                const oftb_fwd_rc = futhark.futhark_entry_batch_oftb_forward(futhark_context, &oftb_out, rsf_out);
-                freeFuthark3D(futhark_context, rsf_out);
-                if (oftb_fwd_rc != 0 or oftb_out == null) {
-                    if (oftb_out) |o| freeFuthark3D(futhark_context, o);
-                    return TrainerError.FutharkTransformFailed;
-                }
-                cached_activations[li + 1] = oftb_out;
-                cur = oftb_out;
-            }
-        }
-        const final_activation = cached_activations[self.num_layers] orelse return TrainerError.FutharkForwardFailed;
-        try self.accelerator.sync();
+        const total_packed = std.math.cast(usize, local_token_count) orelse return TrainerError.ValueOverflow;
+        const per_sample_gradient_length = max_sequence_length * self.model_dim;
+        const total_3d_elements = input_grad.dim0 * input_grad.dim1 * input_grad.dim2;
 
-        var gradient: ?*futhark.struct_futhark_f16_3d = null;
-        defer if (gradient) |value| freeFuthark3D(futhark_context, value);
-
-        const initial_gradient_result = futhark.futhark_entry_compute_initial_grad_l2(
-            futhark_context,
-            &gradient,
-            final_activation,
-            targets.arr,
-        );
-        if (initial_gradient_result != 0 or gradient == null) {
-            if (gradient) |value| freeFuthark3D(futhark_context, value);
-            gradient = null;
-            return TrainerError.FutharkGradientFailed;
-        }
-
-        var layer_backward = self.num_layers;
-        while (layer_backward > 0) : (layer_backward -= 1) {
-            var transformed_gradient: ?*futhark.struct_futhark_f16_3d = null;
-            const backward_transform_result = futhark.futhark_entry_batch_oftb_backward(
-                futhark_context,
-                &transformed_gradient,
-                gradient,
-            );
-            if (backward_transform_result != 0 or transformed_gradient == null) {
-                if (transformed_gradient) |value| freeFuthark3D(futhark_context, value);
-                return TrainerError.FutharkBackwardTransformFailed;
-            }
-            freeFuthark3D(futhark_context, gradient);
-            gradient = transformed_gradient;
-
-            const layer_index = layer_backward - 1;
-            const layer_input: ?*futhark.struct_futhark_f16_3d = cached_activations[layer_index];
-
-            var gradient_tuple: ?*futhark.struct_futhark_opaque_tup3_grad_full = null;
-            const full_gradient_result = futhark.futhark_entry_batch_gradients_full(
-                futhark_context,
-                &gradient_tuple,
-                layer_input,
-                gradient,
-                self.accelerator.layers[layer_index].weights_s.arr,
-                self.accelerator.layers[layer_index].weights_t.arr,
-                clip_min,
-                clip_max,
-            );
-            if (full_gradient_result != 0 or gradient_tuple == null) {
-                if (gradient_tuple) |value| _ = futhark.futhark_free_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16(futhark_context, value);
-                return TrainerError.FutharkFullGradientFailed;
-            }
-            freeFuthark3D(futhark_context, gradient);
-            gradient = null;
-
-            var grad_ws: ?*futhark.struct_futhark_f16_2d = null;
-            var grad_wt: ?*futhark.struct_futhark_f16_2d = null;
-            errdefer {
-                if (grad_ws) |g| _ = futhark.futhark_free_f16_2d(futhark_context, g);
-                if (grad_wt) |g| _ = futhark.futhark_free_f16_2d(futhark_context, g);
-            }
-            var gradient_input: ?*futhark.struct_futhark_f16_3d = null;
-            const proj_rc_0 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_0(
-                futhark_context,
-                &grad_ws,
-                gradient_tuple,
-            );
-            const proj_rc_1 = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_1(
-                futhark_context,
-                &grad_wt,
-                gradient_tuple,
-            );
-            const projection_result = futhark.futhark_project_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16_2(
-                futhark_context,
-                &gradient_input,
-                gradient_tuple,
-            );
-            _ = futhark.futhark_free_opaque_tup3_arr2d_f16_arr2d_f16_arr3d_f16(futhark_context, gradient_tuple);
-            if (proj_rc_0 != 0 or grad_ws == null or proj_rc_1 != 0 or grad_wt == null or projection_result != 0 or gradient_input == null) {
-                if (grad_ws) |g| _ = futhark.futhark_free_f16_2d(futhark_context, g);
-                grad_ws = null;
-                if (grad_wt) |g| _ = futhark.futhark_free_f16_2d(futhark_context, g);
-                grad_wt = null;
-                if (gradient_input) |value| freeFuthark3D(futhark_context, value);
-                return TrainerError.FutharkProjectionFailed;
-            }
-            _ = futhark.futhark_free_f16_2d(futhark_context, grad_ws);
-            grad_ws = null;
-            _ = futhark.futhark_free_f16_2d(futhark_context, grad_wt);
-            grad_wt = null;
-            gradient = gradient_input;
-        }
-        try self.accelerator.sync();
-
-        const gradient_pointer = gradient orelse return TrainerError.FutharkGradientFailed;
-        const total_elements = try std.math.mul(
-            usize,
-            try std.math.mul(usize, effective_batch_size, max_sequence_length),
-            self.model_dim,
-        );
-        const host_gradient = try self.allocator.alloc(f16, total_elements);
+        const host_gradient = try self.allocator.alloc(f16, total_3d_elements);
         defer self.allocator.free(host_gradient);
 
-        const copy_result = futhark.futhark_values_f16_3d(futhark_context, gradient_pointer, @ptrCast(host_gradient.ptr));
+        const copy_result = futhark.futhark_values_f16_3d(futhark_context, input_grad.arr, @ptrCast(host_gradient.ptr));
         if (copy_result != 0) return TrainerError.FutharkGradientCopyFailed;
         try self.accelerator.sync();
 
-        const per_sample_gradient_length = try std.math.mul(usize, max_sequence_length, self.model_dim);
+        const packed_tokens = try self.allocator.alloc(u32, total_packed);
+        defer self.allocator.free(packed_tokens);
+        const packed_grad_f16 = try self.allocator.alloc(f16, total_packed * self.model_dim);
+        defer self.allocator.free(packed_grad_f16);
 
-        var packed_tokens = std.ArrayList(u32).init(self.allocator);
-        defer packed_tokens.deinit();
-        var packed_gradients = std.ArrayList(f32).init(self.allocator);
-        defer packed_gradients.deinit();
-
+        var write_pos: usize = 0;
         for (token_items, 0..) |token_list, batch_index| {
             if (token_list.items.len < 2) continue;
             const seq_len = real_sequence_lengths[batch_index];
-            var seq_index: usize = 0;
-            while (seq_index < seq_len) : (seq_index += 1) {
-                try packed_tokens.append(token_list.items[seq_index]);
-                const src_offset = try std.math.add(
-                    usize,
-                    try std.math.mul(usize, batch_index, per_sample_gradient_length),
-                    try std.math.mul(usize, seq_index, self.model_dim),
+            const batch_grad_base = batch_index * per_sample_gradient_length;
+            for (0..seq_len) |seq_index| {
+                packed_tokens[write_pos] = token_list.items[seq_index];
+                const src_offset = batch_grad_base + seq_index * self.model_dim;
+                if (src_offset + self.model_dim > host_gradient.len) return TrainerError.IndexOutOfBounds;
+                @memcpy(
+                    packed_grad_f16[write_pos * self.model_dim .. (write_pos + 1) * self.model_dim],
+                    host_gradient[src_offset .. src_offset + self.model_dim],
                 );
-                var col: usize = 0;
-                while (col < self.model_dim) : (col += 1) {
-                    if (src_offset + col >= host_gradient.len) return TrainerError.IndexOutOfBounds;
-                    try packed_gradients.append(@floatCast(host_gradient[src_offset + col]));
-                }
+                write_pos += 1;
             }
         }
+        if (write_pos != total_packed) return TrainerError.IndexOutOfBounds;
 
-        if (self.config.use_normalized_gradient_flow and packed_gradients.items.len > 0) {
+        if (self.config.use_normalized_gradient_flow and packed_grad_f16.len > 0) {
             var maximum_absolute_value: f32 = 0.0;
-            for (packed_gradients.items) |value| {
-                if (!std.math.isFinite(value)) return TrainerError.InvalidGradient;
-                const absolute_value = @abs(value);
-                if (absolute_value > maximum_absolute_value) maximum_absolute_value = absolute_value;
+            for (packed_grad_f16) |value| {
+                const fv: f32 = @floatCast(value);
+                if (!std.math.isFinite(fv)) return TrainerError.InvalidGradient;
+                const av = @abs(fv);
+                if (av > maximum_absolute_value) maximum_absolute_value = av;
             }
             if (maximum_absolute_value > 0.0) {
                 var scaled_norm_squared: f64 = 0.0;
-                for (packed_gradients.items) |value| {
-                    const scaled = @as(f64, @floatCast(value)) / @as(f64, @floatCast(maximum_absolute_value));
+                for (packed_grad_f16) |value| {
+                    const fv: f64 = @floatCast(@as(f32, @floatCast(value)));
+                    const scaled = fv / @as(f64, @floatCast(maximum_absolute_value));
                     scaled_norm_squared += scaled * scaled;
                 }
                 const norm = @as(f64, @floatCast(maximum_absolute_value)) * @sqrt(scaled_norm_squared);
@@ -2770,27 +2649,25 @@ pub const DistributedTrainerFuthark = struct {
                 const clip_norm: f64 = @as(f64, @floatCast(self.config.gradient_clip_norm));
                 if (norm > clip_norm and norm > 1e-12) {
                     const scale: f32 = @floatCast(clip_norm / norm);
-                    for (packed_gradients.items) |*value| value.* *= scale;
+                    for (packed_grad_f16) |*value| {
+                        value.* = @floatCast(@as(f32, @floatCast(value.*)) * scale);
+                    }
                 }
             }
         }
 
         if (self.gpu_embedding) |*emb| {
-            if (packed_tokens.items.len > 0) {
-                const packed_grad_f16 = try self.allocator.alloc(f16, packed_gradients.items.len);
-                defer self.allocator.free(packed_grad_f16);
-                for (packed_gradients.items, 0..) |g, gi| packed_grad_f16[gi] = @floatCast(g);
-
+            if (total_packed > 0) {
                 var grad_arr = try accel.FutharkArray2DF16.newFromFlat(
                     &self.accelerator.ctx,
                     packed_grad_f16,
-                    packed_tokens.items.len,
+                    total_packed,
                     self.model_dim,
                 );
                 defer grad_arr.free(&self.accelerator.ctx);
 
                 if (self.coordinator.world_size > 1) {
-                    try emb.backwardAccumulate(packed_tokens.items, &grad_arr);
+                    try emb.backwardAccumulate(packed_tokens, &grad_arr);
                     try self.accelerator.sync();
 
                     const grad_flat_f16 = try emb.readGradFlat(self.allocator);
@@ -2813,7 +2690,7 @@ pub const DistributedTrainerFuthark = struct {
                     for (grad_flat_f32, 0..) |g, gi| reduced_grad_f16[gi] = @floatCast(g);
                     try emb.setGradFromFlat(reduced_grad_f16);
                 } else {
-                    try emb.backwardAccumulate(packed_tokens.items, &grad_arr);
+                    try emb.backwardAccumulate(packed_tokens, &grad_arr);
                     try self.accelerator.sync();
                 }
 

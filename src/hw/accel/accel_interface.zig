@@ -688,6 +688,7 @@ pub const RSFAccelerator = struct {
         targets: *FutharkArray3DF16,
         learning_rate: f16,
         momentum: f16,
+        out_input_grad: ?*FutharkArray3DF16,
     ) AccelError!f16 {
         if (!self.initialized) return AccelError.NullPointer;
         if (self.ctx.ctx == null) return AccelError.NullPointer;
@@ -951,9 +952,23 @@ pub const RSFAccelerator = struct {
             layer_input_reconstructed = null;
         }
 
-        if (grad_out) |g| {
-            _ = futhark.futhark_free_f16_3d(self.ctx.ctx, g);
-            grad_out = null;
+        if (out_input_grad) |out| {
+            if (grad_out) |g| {
+                out.* = FutharkArray3DF16{
+                    .arr = g,
+                    .dim0 = inputs.dim0,
+                    .dim1 = inputs.dim1,
+                    .dim2 = inputs.dim2,
+                };
+                grad_out = null;
+            } else {
+                out.* = FutharkArray3DF16{ .arr = null, .dim0 = 0, .dim1 = 0, .dim2 = 0 };
+            }
+        } else {
+            if (grad_out) |g| {
+                _ = futhark.futhark_free_f16_3d(self.ctx.ctx, g);
+                grad_out = null;
+            }
         }
 
         if (current_act_owned) {
