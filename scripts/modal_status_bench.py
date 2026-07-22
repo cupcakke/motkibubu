@@ -1,6 +1,8 @@
 import json
 import os
+import selectors
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -43,6 +45,8 @@ EPOCHS = int(os.environ.get("JAIDE_BENCH_EPOCHS", "3"))
 SAMPLE_CAP = int(os.environ.get("JAIDE_BENCH_SAMPLE_CAP", "50000"))
 MAX_SEQ_LEN = int(os.environ.get("JAIDE_BENCH_MAX_SEQ_LEN", "256"))
 LEARNING_RATE = os.environ.get("JAIDE_BENCH_LR", "0.0001")
+REASONING_CYCLES = int(os.environ.get("JAIDE_BENCH_REASONING_CYCLES", "1"))
+RELATIONAL_PASS_INTERVAL = int(os.environ.get("JAIDE_BENCH_RELATIONAL_PASS_INTERVAL", "50"))
 
 app = modal.App(APP_NAME)
 
@@ -101,19 +105,39 @@ image = (
 def _log(msg: str) -> None:
     print(f"[bench] {msg}", flush=True)
 
+def _terminate_process_group(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=10)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        return
+    proc.wait()
+
+
 def _run(
     cmd: List[str],
     cwd: str,
-    env: Dict[str, str] = None,
+    env: Optional[Dict[str, str]] = None,
     check: bool = True,
     timeout: int = 900,
-    input_bytes: bytes = None,
+    input_bytes: Optional[bytes] = None,
 ) -> Tuple[int, str, float]:
+    if timeout <= 0:
+        raise ValueError("timeout must be positive")
     _log(f">>> {' '.join(cmd)}  (cwd={cwd})")
-    t0 = time.time()
+    t0 = time.monotonic()
     deadline = t0 + timeout
-
-    stdin_mode = subprocess.PIPE if input_bytes is not None else None
+    stdin_mode = subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL
     proc = subprocess.Popen(
         cmd,
         cwd=cwd,
@@ -122,38 +146,57 @@ def _run(
         stderr=subprocess.STDOUT,
         stdin=stdin_mode,
         bufsize=0,
+        start_new_session=True,
     )
-
+    if proc.stdout is None:
+        _terminate_process_group(proc)
+        raise RuntimeError("subprocess stdout pipe was not created")
     if input_bytes is not None:
-        proc.stdin.write(input_bytes)
-        proc.stdin.close()
-
-    output_lines: List[str] = []
+        if proc.stdin is None:
+            _terminate_process_group(proc)
+            raise RuntimeError("subprocess stdin pipe was not created")
+        try:
+            proc.stdin.write(input_bytes)
+            proc.stdin.flush()
+        finally:
+            proc.stdin.close()
+    selector = selectors.DefaultSelector()
+    selector.register(proc.stdout, selectors.EVENT_READ)
+    output_chunks: List[bytes] = []
     timed_out = False
-
-    for raw_line in iter(proc.stdout.readline, b""):
-        line = raw_line.decode("utf-8", errors="replace")
-        print(line, end="", flush=True)
-        output_lines.append(line)
-        if time.time() > deadline:
-            timed_out = True
-            proc.kill()
+    try:
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                _terminate_process_group(proc)
+                break
+            if proc.poll() is not None:
+                remaining = proc.stdout.read()
+                if remaining:
+                    print(remaining.decode("utf-8", errors="replace"), end="", flush=True)
+                    output_chunks.append(remaining)
+                break
+            events = selector.select(timeout=min(1.0, deadline - now))
+            for key, _ in events:
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                print(chunk.decode("utf-8", errors="replace"), end="", flush=True)
+                output_chunks.append(chunk)
+        if proc.poll() is None:
             proc.wait()
-            break
-
-    if not timed_out:
-        proc.wait()
-
-    dt = time.time() - t0
-    out = "".join(output_lines)
+    finally:
+        selector.close()
+        proc.stdout.close()
+    dt = time.monotonic() - t0
+    out = b"".join(output_chunks).decode("utf-8", errors="replace")
     _log(f"<<< exit={proc.returncode}  dt={dt:.2f}s")
-
     if timed_out:
-        raise subprocess.TimeoutExpired(cmd, timeout, output=out.encode())
-
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out.encode("utf-8"))
     if check and proc.returncode != 0:
         raise SystemExit(f"command failed rc={proc.returncode}: {' '.join(cmd)}")
-
     return proc.returncode, out, dt
 
 def _write_report(report_dir: Path, name: str, content: str) -> None:
@@ -163,19 +206,28 @@ def _write_report(report_dir: Path, name: str, content: str) -> None:
         f.write(content)
     _log(f"report written: {fp}")
 
+def _count_nonempty_lines(path: Path) -> int:
+    count = 0
+    with open(path, "r", encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if line.strip():
+                count += 1
+    return count
+
+
 def _download_finephrase(target_path: Path, cap: int) -> Tuple[int, int]:
     from datasets import load_dataset
 
+    if cap <= 0:
+        raise ValueError("sample cap must be positive")
     target_path.parent.mkdir(parents=True, exist_ok=True)
     if target_path.exists() and target_path.stat().st_size > 0:
-        line_count = 0
+        line_count = _count_nonempty_lines(target_path)
         size = target_path.stat().st_size
-        with open(target_path, "r", encoding="utf-8", errors="replace") as f:
-            for _ in f:
-                line_count += 1
-        if line_count > 0:
+        if line_count >= cap:
             _log(f"dataset already present: {target_path} ({line_count} lines, {size} bytes)")
             return size, line_count
+        _log(f"cached dataset is incomplete: {target_path} ({line_count}/{cap} lines), rebuilding")
 
     tmp = target_path.with_suffix(".tmp.jsonl")
     if tmp.exists():
@@ -183,23 +235,30 @@ def _download_finephrase(target_path: Path, cap: int) -> Tuple[int, int]:
 
     ds = load_dataset("HuggingFaceFW/finephrase", "faq", split="train", streaming=True)
     written = 0
-    with open(tmp, "w", encoding="utf-8") as f_out:
-        for row in ds:
-            text = None
-            if isinstance(row, dict):
-                for key in ("text", "content", "sentence", "article"):
-                    val = row.get(key)
-                    if isinstance(val, str) and val.strip():
-                        text = val.strip()
+    try:
+        with open(tmp, "w", encoding="utf-8") as f_out:
+            for row in ds:
+                text = None
+                if isinstance(row, dict):
+                    for key in ("text", "content", "sentence", "article"):
+                        val = row.get(key)
+                        if isinstance(val, str) and val.strip():
+                            text = val.strip()
+                            break
+                if text and len(text) > 20:
+                    f_out.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
+                    written += 1
+                    if written >= cap:
                         break
-            if text and len(text) > 20:
-                f_out.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
-                written += 1
-                if written >= cap:
-                    break
-    if written == 0:
-        raise RuntimeError("no usable samples downloaded")
-    tmp.replace(target_path)
+            f_out.flush()
+            os.fsync(f_out.fileno())
+        if written < cap:
+            raise RuntimeError(f"dataset ended after {written} usable samples, requested {cap}")
+        tmp.replace(target_path)
+    except BaseException:
+        if tmp.exists():
+            tmp.unlink()
+        raise
     size = target_path.stat().st_size
     _log(f"downloaded {written} samples, {size} bytes -> {target_path}")
     return size, written
@@ -382,6 +441,8 @@ def run_gpu_train_and_infer(
         "sample_cap": SAMPLE_CAP,
         "max_seq_len": MAX_SEQ_LEN,
         "learning_rate": LEARNING_RATE,
+        "reasoning_cycles": REASONING_CYCLES,
+        "relational_pass_interval": RELATIONAL_PASS_INTERVAL,
         "phases": {},
     }
 
@@ -442,6 +503,8 @@ def run_gpu_train_and_infer(
         train_env["JAIDE_MAX_SAMPLES"] = str(min(sample_count, SAMPLE_CAP))
         train_env["JAIDE_MAX_SEQ_LEN"] = str(MAX_SEQ_LEN)
         train_env["JAIDE_LEARNING_RATE"] = LEARNING_RATE
+        train_env["JAIDE_REASONING_CYCLES"] = str(REASONING_CYCLES)
+        train_env["JAIDE_RELATIONAL_PASS_INTERVAL"] = str(RELATIONAL_PASS_INTERVAL)
         vocab_file = Path("/checkpoints/tokenizer.vocab")
         if vocab_file.is_file() and vocab_file.stat().st_size > 0:
             train_env["JAIDE_VOCAB_READY"] = "1"
@@ -647,6 +710,25 @@ def run_gpu_train_and_infer(
 
 @app.local_entrypoint()
 def main():
+    if MODEL_DIM <= 0 or MODEL_DIM % 2 != 0:
+        raise ValueError("JAIDE_BENCH_MODEL_DIM must be a positive even integer")
+    if NUM_LAYERS <= 0:
+        raise ValueError("JAIDE_BENCH_LAYERS must be positive")
+    if BATCH_SIZE <= 0:
+        raise ValueError("JAIDE_BENCH_BATCH must be positive")
+    if EPOCHS <= 0:
+        raise ValueError("JAIDE_BENCH_EPOCHS must be positive")
+    if SAMPLE_CAP <= 0:
+        raise ValueError("JAIDE_BENCH_SAMPLE_CAP must be positive")
+    if MAX_SEQ_LEN <= 0:
+        raise ValueError("JAIDE_BENCH_MAX_SEQ_LEN must be positive")
+    if REASONING_CYCLES <= 0:
+        raise ValueError("JAIDE_BENCH_REASONING_CYCLES must be positive")
+    if RELATIONAL_PASS_INTERVAL <= 0:
+        raise ValueError("JAIDE_BENCH_RELATIONAL_PASS_INTERVAL must be positive")
+    learning_rate_value = float(LEARNING_RATE)
+    if not learning_rate_value > 0.0 or not learning_rate_value < float("inf"):
+        raise ValueError("JAIDE_BENCH_LR must be finite and positive")
     run_id = int(time.time())
     _log(f"launching run_id={run_id}")
 
