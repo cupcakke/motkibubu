@@ -576,12 +576,20 @@ pub const GraphIsomorphismProcessor = struct {
             var src_idx: usize = 0;
             var found_src = false;
             for (node_ids.items, 0..) |nid, idx| {
-                if (std.mem.eql(u8, nid, key.source)) { src_idx = idx; found_src = true; break; }
+                if (std.mem.eql(u8, nid, key.source)) {
+                    src_idx = idx;
+                    found_src = true;
+                    break;
+                }
             }
             var dst_idx: usize = 0;
             var found_dst = false;
             for (node_ids.items, 0..) |nid, idx| {
-                if (std.mem.eql(u8, nid, key.target)) { dst_idx = idx; found_dst = true; break; }
+                if (std.mem.eql(u8, nid, key.target)) {
+                    dst_idx = idx;
+                    found_dst = true;
+                    break;
+                }
             }
             if (found_src and found_dst) {
                 for (edge_entry.value_ptr.items) |edge| {
@@ -1020,6 +1028,23 @@ pub const SparseActivationManager = struct {
     }
 };
 
+pub const GraphDistributionError = Allocator.Error || error{
+    NoActiveCoresAvailable,
+    EdgeSourceOutsideAnyPartition,
+    EdgeTargetOutsideAnyPartition,
+    LocalEdgeSourceMissing,
+    LocalEdgeTargetMissing,
+    DistributionNodeCoverageMismatch,
+    LocalGraphIntegrityValidationFailed,
+};
+
+pub const GraphDistributionStats = struct {
+    active_core_count: usize,
+    total_node_count: usize,
+    total_local_edge_count: usize,
+    cross_partition_edge_count: usize,
+};
+
 pub const CoreIdSet = AutoHashMap(usize, void);
 
 pub const PowerGatingController = struct {
@@ -1204,74 +1229,121 @@ pub const RelationalGraphProcessingUnit = struct {
         }
     }
 
-    pub fn distributeGraph(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph) !void {
-        var node_list = ArrayList([]const u8).init(self.allocator);
-        defer node_list.deinit();
-
+    pub fn distributeGraph(self: *RelationalGraphProcessingUnit, graph: *SelfSimilarRelationalGraph) GraphDistributionError!GraphDistributionStats {
+        var node_list = std.ArrayListUnmanaged([]const u8){};
+        defer node_list.deinit(self.allocator);
+        node_list.ensureTotalCapacity(self.allocator, graph.nodes.count()) catch return error.OutOfMemory;
         var node_iter = graph.nodes.iterator();
         while (node_iter.next()) |entry| {
-            try node_list.append(entry.key_ptr.*);
+            node_list.appendAssumeCapacity(entry.key_ptr.*);
+        }
+        std.mem.sort([]const u8, node_list.items, {}, struct {
+            fn lessThan(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.order(u8, a, b) == .lt;
+            }
+        }.lessThan);
+
+        var temp_graphs = std.AutoHashMap(usize, *SelfSimilarRelationalGraph).init(self.allocator);
+        defer {
+            var cleanup_iter = temp_graphs.iterator();
+            while (cleanup_iter.next()) |entry| {
+                entry.value_ptr.*.deinit();
+                self.allocator.destroy(entry.value_ptr.*);
+            }
+            temp_graphs.deinit();
         }
 
-        var cores_available = ArrayList(usize).init(self.allocator);
-        defer cores_available.deinit();
+        var active_core_ids = std.ArrayListUnmanaged(usize){};
+        defer active_core_ids.deinit(self.allocator);
 
         var core_iter = self.noc.cores.iterator();
         while (core_iter.next()) |entry| {
-            _ = try entry.value_ptr.createLocalGraph();
+            const core_id = entry.key_ptr.*;
+            const staged = self.allocator.create(SelfSimilarRelationalGraph) catch return error.OutOfMemory;
+            var staged_tracked = false;
+            defer if (!staged_tracked) self.allocator.destroy(staged);
+            staged.* = SelfSimilarRelationalGraph.init(self.allocator) catch return error.OutOfMemory;
+            temp_graphs.put(core_id, staged) catch return error.OutOfMemory;
+            staged_tracked = true;
             if (entry.value_ptr.state != .power_gated) {
-                try cores_available.append(entry.key_ptr.*);
+                active_core_ids.append(self.allocator, core_id) catch return error.OutOfMemory;
             }
         }
 
-        if (cores_available.items.len == 0) return;
+        if (active_core_ids.items.len == 0) return error.NoActiveCoresAvailable;
 
-        const nodes_per_core = node_list.items.len / cores_available.items.len;
-        const remainder = node_list.items.len % cores_available.items.len;
+        std.mem.sort(usize, active_core_ids.items, {}, std.sort.asc(usize));
 
-        var start_idx: usize = 0;
-        var idx: usize = 0;
-        while (idx < cores_available.items.len) : (idx += 1) {
-            const core_id = cores_available.items[idx];
-            const extra: usize = if (idx < remainder) 1 else 0;
-            const end_idx = start_idx + nodes_per_core + extra;
+        const total_nodes = node_list.items.len;
+        const base_count = total_nodes / active_core_ids.items.len;
+        const remainder = total_nodes % active_core_ids.items.len;
 
-            if (self.noc.getCore(core_id)) |core| {
-                const local_graph = core.local_graph orelse return error.LocalGraphUnavailable;
-                const core_nodes = node_list.items[start_idx..end_idx];
+        var node_to_core = std.StringHashMap(usize).init(self.allocator);
+        defer node_to_core.deinit();
+        node_to_core.ensureTotalCapacity(@intCast(total_nodes)) catch return error.OutOfMemory;
 
-                for (core_nodes) |node_id| {
-                    if (graph.nodes.get(node_id)) |node| {
-                        var node_clone = try node.clone(self.allocator);
-                        var node_transferred = false;
-                        defer if (!node_transferred) node_clone.deinit();
-                        try local_graph.addNode(node_clone);
-                        node_transferred = true;
-                    }
-                }
+        var offset: usize = 0;
+        for (active_core_ids.items, 0..) |core_id, idx| {
+            const segment_len = base_count + @as(usize, if (idx < remainder) 1 else 0);
+            const segment = node_list.items[offset .. offset + segment_len];
+            offset += segment_len;
 
-                var edge_iter = graph.edges.iterator();
-                while (edge_iter.next()) |edge_entry| {
-                    const key = edge_entry.key_ptr.*;
-                    var source_in_core = false;
-                    var target_in_core = false;
+            const staged = temp_graphs.get(core_id).?;
+            staged.nodes.ensureTotalCapacity(@intCast(segment_len)) catch return error.OutOfMemory;
 
-                    for (core_nodes) |node_id| {
-                        if (std.mem.eql(u8, key.source, node_id)) source_in_core = true;
-                        if (std.mem.eql(u8, key.target, node_id)) target_in_core = true;
-                    }
-
-                    if (source_in_core and target_in_core) {
-                        for (edge_entry.value_ptr.items) |edge| {
-                            const edge_clone = try edge.clone(self.allocator);
-                            try local_graph.addEdge(edge_clone.source, edge_clone.target, edge_clone);
-                        }
-                    }
-                }
-
-                start_idx = end_idx;
+            for (segment) |node_id| {
+                const node = graph.nodes.getPtr(node_id).?;
+                const node_clone = node.clone(self.allocator) catch return error.OutOfMemory;
+                staged.addNode(node_clone) catch return error.OutOfMemory;
+                node_to_core.putAssumeCapacity(node_id, core_id);
             }
         }
+
+        var total_local_edges: usize = 0;
+        var cross_partition_edges: usize = 0;
+        var edge_iter = graph.edges.iterator();
+        while (edge_iter.next()) |edge_entry| {
+            const key = edge_entry.key_ptr.*;
+            const source_core = node_to_core.get(key.source) orelse return error.EdgeSourceOutsideAnyPartition;
+            const target_core = node_to_core.get(key.target) orelse return error.EdgeTargetOutsideAnyPartition;
+            if (source_core == target_core) {
+                const staged = temp_graphs.get(source_core).?;
+                for (edge_entry.value_ptr.items) |edge| {
+                    const edge_clone = edge.clone(self.allocator) catch return error.OutOfMemory;
+                    staged.addEdge(edge_clone.source, edge_clone.target, edge_clone) catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        error.SourceNodeNotFound => return error.LocalEdgeSourceMissing,
+                        error.TargetNodeNotFound => return error.LocalEdgeTargetMissing,
+                    };
+                }
+                total_local_edges += edge_entry.value_ptr.items.len;
+            } else {
+                cross_partition_edges += edge_entry.value_ptr.items.len;
+            }
+        }
+
+        var covered_nodes: usize = 0;
+        for (active_core_ids.items) |core_id| {
+            const staged = temp_graphs.get(core_id).?;
+            staged.validateGraphIntegrity() catch return error.LocalGraphIntegrityValidationFailed;
+            covered_nodes += staged.nodeCount();
+        }
+        if (covered_nodes != total_nodes) return error.DistributionNodeCoverageMismatch;
+
+        var commit_iter = self.noc.cores.iterator();
+        while (commit_iter.next()) |entry| {
+            const core_id = entry.key_ptr.*;
+            const staged = temp_graphs.get(core_id).?;
+            entry.value_ptr.setLocalGraph(staged, true);
+            _ = temp_graphs.remove(core_id);
+        }
+
+        return GraphDistributionStats{
+            .active_core_count = active_core_ids.items.len,
+            .total_node_count = total_nodes,
+            .total_local_edge_count = total_local_edges,
+            .cross_partition_edge_count = cross_partition_edges,
+        };
     }
 
     pub fn processIsomorphismParallel(self: *RelationalGraphProcessingUnit, pattern_graph: *SelfSimilarRelationalGraph) !ArrayList(ArrayList([]const u8)) {
@@ -1728,7 +1800,9 @@ test "RelationalGraphProcessingUnit distributeGraph" {
     const n4 = try Node.init(allocator, "n4", "d4", Qubit.initBasis0(), 0.0);
     try graph.addNode(n4);
 
-    try rpgu.distributeGraph(&graph);
+    const dist_stats = try rpgu.distributeGraph(&graph);
+    try testing.expectEqual(@as(usize, 4), dist_stats.total_node_count);
+    try testing.expectEqual(@as(usize, 4), dist_stats.active_core_count);
 
     var total_nodes: usize = 0;
     var core_iter = rpgu.noc.cores.iterator();

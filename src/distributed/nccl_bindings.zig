@@ -119,17 +119,19 @@ pub extern fn cudaGetDevice(device: *c_int) CudaError;
 pub extern fn cudaMalloc(devPtr: *?*anyopaque, size: usize) CudaError;
 pub extern fn cudaFree(devPtr: ?*anyopaque) CudaError;
 pub extern fn cudaMemcpy(dst: ?*anyopaque, src: ?*const anyopaque, count: usize, kind: c_int) CudaError;
+pub extern fn cudaMemcpyAsync(dst: ?*anyopaque, src: ?*const anyopaque, count: usize, kind: c_int, stream: ?*anyopaque) CudaError;
 pub extern fn cudaMemset(devPtr: ?*anyopaque, value: c_int, count: usize) CudaError;
 pub extern fn cudaDeviceSynchronize() CudaError;
 pub extern fn cudaStreamCreate(pStream: **anyopaque) CudaError;
 pub extern fn cudaStreamDestroy(stream: *anyopaque) CudaError;
 pub extern fn cudaStreamSynchronize(stream: *anyopaque) CudaError;
 pub extern fn cudaGetErrorString(err: CudaError) [*:0]const u8;
+pub extern fn cudaGetErrorName(err: CudaError) [*:0]const u8;
 pub extern fn cudaGetLastError() CudaError;
+pub extern fn cudaPeekAtLastError() CudaError;
 
 pub const cudaMemcpyKind = struct {
     pub const cudaMemcpyHostToDevice: c_int = 1;
     pub const cudaMemcpyDeviceToHost: c_int = 2;
     pub const cudaMemcpyDeviceToDevice: c_int = 3;
 };
-

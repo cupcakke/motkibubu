@@ -20,6 +20,7 @@ pub const quantum_task_adapter = @import("quantum_task_adapter.zig");
 pub const reasoning_orchestrator = @import("reasoning_orchestrator.zig");
 pub const safety = @import("safety.zig");
 pub const signal_propagation = @import("signal_propagation.zig");
+pub const graph_import = @import("graph_import.zig");
 pub const surprise_memory = @import("surprise_memory.zig");
 pub const verified_inference_engine = @import("verified_inference_engine.zig");
 pub const zk_verification = @import("zk_verification.zig");
@@ -82,6 +83,8 @@ pub const SparseActivationManager = r_gpu.SparseActivationManager;
 pub const PowerGatingController = r_gpu.PowerGatingController;
 pub const RPGUStatistics = r_gpu.RPGUStatistics;
 pub const RouteKey = r_gpu.RouteKey;
+pub const GraphDistributionError = r_gpu.GraphDistributionError;
+pub const GraphDistributionStats = r_gpu.GraphDistributionStats;
 
 pub const EntangledStochasticSymmetryOptimizer = esso_optimizer.EntangledStochasticSymmetryOptimizer;
 pub const EssoOptimizationState = esso_optimizer.OptimizationState;
@@ -391,4 +394,3 @@ test "core_relational module integration" {
 
     try std.testing.expect(kernel.cycle_count == 0);
 }
-

@@ -9,6 +9,8 @@ const nccl = @import("distributed/nccl_bindings.zig");
 const modal_gpu = @import("distributed/modal_gpu.zig");
 const core_relational = @import("core_relational/mod.zig");
 const accel_interface = @import("hw/accel/accel_interface.zig");
+const graph_stage = @import("distributed/graph_stage.zig");
+const gpu_coordinator = @import("distributed/gpu_coordinator.zig");
 
 fn extractDatasetText(allocator: std.mem.Allocator, line: []const u8) !?[]const u8 {
     const parsed = std.json.parseFromSlice(
@@ -672,11 +674,6 @@ pub fn main() !void {
     };
     defer if (nccl_id_path_owned) |owned| allocator.free(owned);
 
-    std.debug.print(
-        "[Rank {d}] NCCL ID exchange path: {s}\n",
-        .{ rank, nccl_id_path },
-    );
-
     const nccl_ready_path = try std.fmt.allocPrint(
         allocator,
         "{s}.ready",
@@ -684,83 +681,99 @@ pub fn main() !void {
     );
     defer allocator.free(nccl_ready_path);
 
-    var nccl_id: nccl.ncclUniqueId = undefined;
+    var nccl_id_opt: ?nccl.ncclUniqueId = null;
 
-    if (rank == 0) {
-        std.fs.deleteFileAbsolute(nccl_ready_path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
+    if (world_size > 1) {
+        std.debug.print(
+            "[Rank {d}] NCCL ID exchange path: {s}\n",
+            .{ rank, nccl_id_path },
+        );
 
-        std.fs.deleteFileAbsolute(nccl_id_path) catch |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        };
+        if (rank == 0) {
+            std.fs.deleteFileAbsolute(nccl_ready_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
 
-        const result = nccl.ncclGetUniqueId(&nccl_id);
-        if (result != .ncclSuccess) {
-            return error.NCCLGetUniqueIdFailed;
-        }
+            std.fs.deleteFileAbsolute(nccl_id_path) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
 
-        {
-            const id_file = try std.fs.createFileAbsolute(
+            var nccl_id: nccl.ncclUniqueId = undefined;
+            const result = nccl.ncclGetUniqueId(&nccl_id);
+            if (result != .ncclSuccess) {
+                return error.NCCLGetUniqueIdFailed;
+            }
+
+            {
+                const id_file = try std.fs.createFileAbsolute(
+                    nccl_id_path,
+                    .{ .truncate = true },
+                );
+                defer id_file.close();
+
+                try id_file.writeAll(std.mem.asBytes(&nccl_id));
+                try id_file.sync();
+            }
+
+            {
+                const ready_file = try std.fs.createFileAbsolute(
+                    nccl_ready_path,
+                    .{ .truncate = true },
+                );
+                defer ready_file.close();
+
+                try ready_file.writeAll("ready");
+                try ready_file.sync();
+            }
+
+            nccl_id_opt = nccl_id;
+            std.debug.print(
+                "[Rank 0] Generated NCCL ID at {s}\n",
+                .{nccl_id_path},
+            );
+        } else {
+            const maximum_attempts: usize = 3000;
+            var attempts: usize = 0;
+
+            while (attempts < maximum_attempts) : (attempts += 1) {
+                const ready_file = std.fs.openFileAbsolute(
+                    nccl_ready_path,
+                    .{ .mode = .read_only },
+                ) catch {
+                    std.time.sleep(100 * std.time.ns_per_ms);
+                    continue;
+                };
+                ready_file.close();
+                break;
+            }
+
+            if (attempts >= maximum_attempts) {
+                return error.NCCLIdTimeout;
+            }
+
+            const id_file = try std.fs.openFileAbsolute(
                 nccl_id_path,
-                .{ .truncate = true },
+                .{ .mode = .read_only },
             );
             defer id_file.close();
 
-            try id_file.writeAll(std.mem.asBytes(&nccl_id));
-            try id_file.sync();
-        }
+            var nccl_id: nccl.ncclUniqueId = undefined;
+            const bytes_read = try id_file.readAll(std.mem.asBytes(&nccl_id));
+            if (bytes_read != @sizeOf(nccl.ncclUniqueId)) {
+                return error.NCCLIdReadFailed;
+            }
 
-        {
-            const ready_file = try std.fs.createFileAbsolute(
-                nccl_ready_path,
-                .{ .truncate = true },
+            nccl_id_opt = nccl_id;
+            std.debug.print(
+                "[Rank {d}] Loaded NCCL ID from rank 0\n",
+                .{rank},
             );
-            defer ready_file.close();
-
-            try ready_file.writeAll("ready");
-            try ready_file.sync();
         }
-
-        std.debug.print(
-            "[Rank 0] Generated NCCL ID at {s}\n",
-            .{nccl_id_path},
-        );
     } else {
-        const maximum_attempts: usize = 3000;
-        var attempts: usize = 0;
-
-        while (attempts < maximum_attempts) : (attempts += 1) {
-            const ready_file = std.fs.openFileAbsolute(
-                nccl_ready_path,
-                .{ .mode = .read_only },
-            ) catch {
-                std.time.sleep(100 * std.time.ns_per_ms);
-                continue;
-            };
-            ready_file.close();
-            break;
-        }
-
-        if (attempts >= maximum_attempts) {
-            return error.NCCLIdTimeout;
-        }
-
-        const id_file = try std.fs.openFileAbsolute(
-            nccl_id_path,
-            .{ .mode = .read_only },
-        );
-        defer id_file.close();
-
-        const bytes_read = try id_file.readAll(std.mem.asBytes(&nccl_id));
-        if (bytes_read != @sizeOf(nccl.ncclUniqueId)) {
-            return error.NCCLIdReadFailed;
-        }
-
         std.debug.print(
-            "[Rank {d}] Loaded NCCL ID from rank 0\n",
+            "[Rank {d}] Single-GPU mode: skipping NCCL ID exchange and communicator initialization\n",
             .{rank},
         );
     }
@@ -770,13 +783,13 @@ pub fn main() !void {
         world_size,
         rank,
         local_rank,
-        nccl_id,
+        nccl_id_opt,
     );
     defer coordinator.deinit();
 
     std.debug.print(
-        "[Rank {d}] GPU coordinator initialized\n",
-        .{rank},
+        "[Rank {d}] GPU coordinator initialized (mode={s}, nccl_initialized={})\n",
+        .{ rank, @tagName(coordinator.mode), coordinator.ncclInitialized() },
     );
 
     const model_dim_string_owned: ?[]u8 = std.process.getEnvVarOwned(
@@ -1145,7 +1158,16 @@ pub fn main() !void {
         );
     }
 
+    var graph_tracker = graph_stage.GraphStageTracker.init(
+        rank,
+        world_size,
+        local_rank,
+        coordinator.device_id,
+        coordinator.ncclInitialized(),
+        samples.len,
+    );
     var graph_stage_error: ?anyerror = null;
+    var commit_stats: ?DistributedTrainerFuthark.GraphCommitStats = null;
 
     graph_construction: {
         if (coordinator.isRoot()) {
@@ -1155,107 +1177,42 @@ pub fn main() !void {
             );
         }
 
-        var sample_hashes = std.ArrayList(u64).init(allocator);
-        defer sample_hashes.deinit();
-
-        for (samples) |text| {
-            if (text.len == 0) continue;
-            const h = fnv1aHashBytes(std.mem.sliceAsBytes(text));
-            sample_hashes.append(h) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-        }
-
-        if (sample_hashes.items.len > 0) {
-            const graph_ctx = &trainer.accelerator.ctx;
-
-            var gpu_result = accel_interface.batchEncodeGraph(
-                graph_ctx,
-                sample_hashes.items,
-                0,
-                allocator,
-            ) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer gpu_result.free(graph_ctx);
-
-            const node_hashes = gpu_result.hashes.valuesSlice(graph_ctx, allocator) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer allocator.free(node_hashes);
-
-            const re_a_vals = gpu_result.re_a.valuesSlice(graph_ctx, allocator) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer allocator.free(re_a_vals);
-
-            const im_a_vals = gpu_result.im_a.valuesSlice(graph_ctx, allocator) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer allocator.free(im_a_vals);
-
-            const re_b_vals = gpu_result.re_b.valuesSlice(graph_ctx, allocator) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer allocator.free(re_b_vals);
-
-            const im_b_vals = gpu_result.im_b.valuesSlice(graph_ctx, allocator) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer allocator.free(im_b_vals);
-
-            const edge_src_vals = gpu_result.edge_srcs.valuesSlice(graph_ctx, allocator) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer allocator.free(edge_src_vals);
-
-            const edge_tgt_vals = gpu_result.edge_tgts.valuesSlice(graph_ctx, allocator) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-            defer allocator.free(edge_tgt_vals);
-
-            trainer.nsir_graph.bulkImportFromGPU(
-                node_hashes,
-                re_a_vals,
-                im_a_vals,
-                re_b_vals,
-                im_b_vals,
-                edge_src_vals,
-                edge_tgt_vals,
-            ) catch |err| {
-                graph_stage_error = err;
-                break :graph_construction;
-            };
-
-            if (coordinator.isRoot()) {
-                std.debug.print(
-                    "[Rank {d}] Knowledge graph: {d} nodes encoded via GPU\n",
-                    .{ rank, node_hashes.len },
-                );
-            }
-        }
-
-        trainer.signal_engine.propagateStep() catch |err| {
+        var hashing_timer = std.time.Timer.start() catch |err| {
             graph_stage_error = err;
             break :graph_construction;
         };
 
-        trainer.r_gpu.distributeGraph(
-            trainer.nsir_graph,
+        var sample_hashes = std.ArrayList(u64).init(allocator);
+        defer sample_hashes.deinit();
+
+        graph_tracker.markBegin(.sample_hashing);
+        for (samples) |text| {
+            if (text.len == 0) continue;
+            const h = fnv1aHashBytes(std.mem.sliceAsBytes(text));
+            sample_hashes.append(h) catch |err| {
+                graph_tracker.markFailure(.sample_hashing, err);
+                graph_stage_error = err;
+                break :graph_construction;
+            };
+        }
+        graph_tracker.markEnd(.sample_hashing, hashing_timer.read());
+        graph_tracker.sample_count = sample_hashes.items.len;
+
+        commit_stats = trainer.constructDatasetGraph(
+            sample_hashes.items,
+            0,
+            &graph_tracker,
         ) catch |err| {
             graph_stage_error = err;
             break :graph_construction;
         };
     }
+
+    graph_tracker.markBegin(.distributed_synchronization);
+    var sync_timer = std.time.Timer.start() catch |err| {
+        graph_tracker.markFailure(.distributed_synchronization, err);
+        return err;
+    };
 
     synchronizeStageStatus(
         allocator,
@@ -1264,6 +1221,8 @@ pub fn main() !void {
         "knowledge_graph",
         graph_stage_error,
     ) catch |err| {
+        graph_tracker.markFailure(.distributed_synchronization, err);
+        graph_tracker.printStageSummary();
         std.debug.print(
             "[Rank {d}] knowledge graph stage failed: {}\n",
             .{ rank, err },
@@ -1273,11 +1232,53 @@ pub fn main() !void {
         }
         return err;
     };
+    graph_tracker.markEnd(.distributed_synchronization, sync_timer.read());
+
+    if (graph_stage_error) |err| {
+        graph_tracker.printStageSummary();
+        return err;
+    }
+    if (graph_tracker.first_error) |err| {
+        graph_tracker.printStageSummary();
+        return err;
+    }
+
+    const stats = commit_stats orelse {
+        graph_tracker.markFailure(.graph_commit, error.GraphCommitMissing);
+        graph_tracker.printStageSummary();
+        return error.GraphCommitMissing;
+    };
+
+    if (coordinator.isRoot()) {
+        std.debug.print(
+            "GRAPH_CONTRACT rank={d} nodes={d} edge_slots={d} valid_edges={d} sentinel_edges={d}\n",
+            .{ rank, stats.node_count, stats.edge_slot_count, stats.valid_edge_count, stats.sentinel_edge_count },
+        );
+        std.debug.print(
+            "GRAPH_COMMIT rank={d} nodes={d} active_cores={d} local_edges={d} cross_partition_edges={d} total_ms={d:.3}\n",
+            .{
+                rank,
+                stats.node_count,
+                stats.distribution_active_cores,
+                stats.distribution_local_edges,
+                stats.distribution_cross_partition_edges,
+                @as(f64, @floatFromInt(stats.total_duration_ns)) / 1.0e6,
+            },
+        );
+    }
+    graph_tracker.printStageSummary();
 
     std.debug.print(
         "[Rank {d}] Knowledge graph populated and distributed\n",
         .{rank},
     );
+
+    if (coordinator.isRoot()) {
+        std.debug.print(
+            "TRAINING_BEGIN rank={d} samples={d}\n",
+            .{ rank, samples.len },
+        );
+    }
 
     var loss_history = std.ArrayList(EpochMetric).init(allocator);
     defer loss_history.deinit();

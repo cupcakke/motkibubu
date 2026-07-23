@@ -1,0 +1,7 @@
+FUTHARK_VERSION=0.26.4
+FUTHARK_TAG=v0.26.4
+FUTHARK_ARCHIVE=futhark-0.26.4-linux-x86_64.tar.xz
+FUTHARK_URL=https://github.com/diku-dk/futhark/releases/download/v0.26.4/futhark-0.26.4-linux-x86_64.tar.xz
+FUTHARK_SHA256=bd07eba4c8f2b39ed7b494bf880a3fc5fe46254cd0cabd8ca1a63e5cf240f300
+ZIG_VERSION=0.14.1
+ZIG_URL=https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz

@@ -186,20 +186,27 @@ pub const SignalPropagationEngine = struct {
         node.qubit.normalizeInPlace();
     }
 
+    fn ensureActivationTrace(self: *Self, node_id: []const u8) !*ActivationTrace {
+        if (self.activation_traces.getPtr(node_id)) |existing| {
+            return existing;
+        }
+        const key_copy = try self.allocator.dupe(u8, node_id);
+        errdefer self.allocator.free(key_copy);
+        const trace = try ActivationTrace.init(self.allocator, node_id);
+        errdefer {
+            var mutable_trace = trace;
+            mutable_trace.deinit();
+        }
+        try self.activation_traces.put(key_copy, trace);
+        return self.activation_traces.getPtr(node_id).?;
+    }
+
     pub fn initiateSignal(self: *Self, source_node_id: []const u8, initial_signal: SignalState) !void {
         const source_node = self.graph.getNode(source_node_id);
         if (source_node == null) return error.NodeNotFound;
 
-        var result = try self.activation_traces.getOrPut(source_node_id);
-        if (!result.found_existing) {
-            const key_copy = try self.allocator.dupe(u8, source_node_id);
-            errdefer self.allocator.free(key_copy);
-            const trace = try ActivationTrace.init(self.allocator, source_node_id);
-            result.value_ptr.* = trace;
-            result.key_ptr.* = key_copy;
-        }
-
-        try result.value_ptr.recordSignal(initial_signal);
+        const trace_ptr = try self.ensureActivationTrace(source_node_id);
+        try trace_ptr.recordSignal(initial_signal);
         self.statistics.total_activations += 1;
 
         source_node.?.phase = initial_signal.phase;
@@ -251,14 +258,11 @@ pub const SignalPropagationEngine = struct {
                 transmitted_signal.phase += std.math.atan2(edge.quantum_correlation.im, edge.quantum_correlation.re);
                 transmitted_signal.advance(self.time_step);
 
-                const target_id_copy = try self.allocator.dupe(u8, target_id);
-                errdefer self.allocator.free(target_id_copy);
-
-                if (node_signals.get(target_id)) |existing| {
-                    const combined = existing.combine(&transmitted_signal);
-                    self.allocator.free(target_id_copy);
-                    try node_signals.put(target_id, combined);
+                if (node_signals.getPtr(target_id)) |existing| {
+                    existing.* = existing.combine(&transmitted_signal);
                 } else {
+                    const target_id_copy = try self.allocator.dupe(u8, target_id);
+                    errdefer self.allocator.free(target_id_copy);
                     try node_signals.put(target_id_copy, transmitted_signal);
                 }
             }
@@ -283,16 +287,8 @@ pub const SignalPropagationEngine = struct {
             }
             normalizeNodeQubit(node);
 
-            var result = try self.activation_traces.getOrPut(node_id);
-            if (!result.found_existing) {
-                const key_copy = try self.allocator.dupe(u8, node_id);
-                errdefer self.allocator.free(key_copy);
-                const trace = try ActivationTrace.init(self.allocator, node_id);
-                result.value_ptr.* = trace;
-                result.key_ptr.* = key_copy;
-            }
-
-            try result.value_ptr.recordSignal(signal);
+            const trace_ptr = try self.ensureActivationTrace(node_id);
+            try trace_ptr.recordSignal(signal);
             self.statistics.total_activations += 1;
 
             const hash_val = std.hash_map.hashString(node_id);
@@ -377,6 +373,7 @@ pub const SignalPropagationEngine = struct {
         var trace_iter = self.activation_traces.iterator();
         while (trace_iter.next()) |entry| {
             const key_copy = try allocator.dupe(u8, entry.key_ptr.*);
+            errdefer allocator.free(key_copy);
             try result.put(key_copy, entry.value_ptr.getAverageAmplitude());
         }
         return result;

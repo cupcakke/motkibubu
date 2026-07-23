@@ -415,7 +415,9 @@ pub const EntangledStochasticSymmetryOptimizer = struct {
 
 fn getGlobalAllocator() Allocator {
     const GPA = std.heap.GeneralPurposeAllocator(.{ .thread_safe = true });
-    const gpa_state = struct { var gpa: GPA = .{}; };
+    const gpa_state = struct {
+        var gpa: GPA = .{};
+    };
     return gpa_state.gpa.allocator();
 }
 
@@ -474,9 +476,15 @@ export fn jaide_get_error_string(code: c_int) callconv(.C) [*c]const u8 {
     };
 }
 
-export fn jaide_version_major() callconv(.C) c_int { return VERSION_MAJOR; }
-export fn jaide_version_minor() callconv(.C) c_int { return VERSION_MINOR; }
-export fn jaide_version_patch() callconv(.C) c_int { return VERSION_PATCH; }
+export fn jaide_version_major() callconv(.C) c_int {
+    return VERSION_MAJOR;
+}
+export fn jaide_version_minor() callconv(.C) c_int {
+    return VERSION_MINOR;
+}
+export fn jaide_version_patch() callconv(.C) c_int {
+    return VERSION_PATCH;
+}
 
 export fn jaide_create_graph() callconv(.C) ?*CGraph {
     const allocator = getGlobalAllocator();
@@ -514,9 +522,8 @@ export fn jaide_add_node(
     defer ctx.lock.unlock();
     if (ctx.inner.nodes.get(id_slice) != null) return JAIDE_ERROR_DUPLICATE_NODE;
     const qubit = nsir_core.Qubit.init(Complex(f64).init(1.0, 0.0), Complex(f64).init(0.0, 0.0));
-    var node = Node.init(ctx.allocator, id_slice, type_slice, qubit, 0.0) catch return JAIDE_ERROR_OUT_OF_MEMORY;
+    const node = Node.init(ctx.allocator, id_slice, type_slice, qubit, 0.0) catch return JAIDE_ERROR_OUT_OF_MEMORY;
     ctx.inner.addNode(node) catch {
-        node.deinit();
         return JAIDE_ERROR_OPERATION_FAILED;
     };
     return JAIDE_SUCCESS;
@@ -631,7 +638,7 @@ export fn jaide_add_edge(
     defer ctx.lock.unlock();
     if (ctx.inner.nodes.get(source_slice) == null or ctx.inner.nodes.get(target_slice) == null) return JAIDE_ERROR_NODE_NOT_FOUND;
     if (std.mem.eql(u8, source_slice, target_slice)) return JAIDE_ERROR_SELF_REFERENCE;
-    var edge = Edge.init(
+    const edge = Edge.init(
         ctx.allocator,
         source_slice,
         target_slice,
@@ -639,9 +646,8 @@ export fn jaide_add_edge(
         clamp01(weight),
         Complex(f64).init(0.0, 0.0),
         DEFAULT_EDGE_FRACTAL_DIM,
-    );
+    ) catch return JAIDE_ERROR_OUT_OF_MEMORY;
     ctx.inner.addEdge(source_slice, target_slice, edge) catch {
-        edge.deinit();
         return JAIDE_ERROR_OPERATION_FAILED;
     };
     return JAIDE_SUCCESS;
@@ -789,7 +795,7 @@ export fn jaide_get_topology_hash(
     @memset(out_hash[0..max_len], 0);
     ctx.lock.lock();
     defer ctx.lock.unlock();
-    const hash_hex = ctx.inner.getTopologyHashHex();
+    const hash_hex = ctx.inner.getTopologyHashHex() catch return JAIDE_ERROR_OPERATION_FAILED;
     const copy_len = @min(hash_hex.len, max_len - 1);
     @memcpy(out_hash[0..copy_len], hash_hex[0..copy_len]);
     return JAIDE_SUCCESS;
@@ -1132,4 +1138,3 @@ export fn jaide_apply_identity_gate(
 ) callconv(.C) c_int {
     return jaide_apply_gate(graph, node_id, 0);
 }
-
