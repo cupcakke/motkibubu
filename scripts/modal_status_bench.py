@@ -1,9 +1,12 @@
+import hashlib
 import json
 import os
+import re
 import selectors
 import shutil
 import signal
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -48,12 +51,36 @@ LEARNING_RATE = os.environ.get("JAIDE_BENCH_LR", "0.0001")
 REASONING_CYCLES = int(os.environ.get("JAIDE_BENCH_REASONING_CYCLES", "1"))
 RELATIONAL_PASS_INTERVAL = int(os.environ.get("JAIDE_BENCH_RELATIONAL_PASS_INTERVAL", "50"))
 
+EDGE_SLOTS_PER_NODE = 3
+GRAPH_SENTINEL_COUNT = 6
+
+
+def _load_release_pins() -> Dict[str, str]:
+    pins: Dict[str, str] = {}
+    release_path = LOCAL_PROJECT_DIR / "scripts" / "futhark.release"
+    with open(release_path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            pins[key] = value
+    for required in ("FUTHARK_VERSION", "FUTHARK_URL", "FUTHARK_SHA256", "ZIG_VERSION", "ZIG_URL"):
+        if not pins.get(required):
+            raise ValueError(f"scripts/futhark.release is missing {required}")
+    return pins
+
+
+PINS = _load_release_pins()
+
 app = modal.App(APP_NAME)
 
 data_volume = modal.Volume.from_name("jaide-bench-data", create_if_missing=True)
 checkpoint_volume = modal.Volume.from_name("jaide-bench-checkpoints", create_if_missing=True)
 report_volume = modal.Volume.from_name("jaide-bench-reports", create_if_missing=True)
 build_volume = modal.Volume.from_name("jaide-bench-build", create_if_missing=True)
+
+_zig_archive = os.path.basename(PINS["ZIG_URL"].rsplit("/", 1)[-1]).removesuffix(".tar.xz")
 
 image = (
     modal.Image.from_registry(
@@ -71,23 +98,24 @@ image = (
     .pip_install("pyarrow", "requests", "zstandard", "datasets", "huggingface_hub", "hf_xet")
     .run_commands(
         "mkdir -p /opt",
-        "curl -sL https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz "
-        "| tar -xJ -C /opt",
-        "ln -sf /opt/zig-x86_64-linux-0.14.1/zig /usr/local/bin/zig",
+        f"curl -fsSL {PINS['ZIG_URL']} | tar -xJ -C /opt",
+        f"ln -sf /opt/{_zig_archive}/zig /usr/local/bin/zig",
         "zig version",
     )
     .run_commands(
-        "curl -sL https://github.com/diku-dk/futhark/releases/download/nightly/"
-        "futhark-nightly-linux-x86_64.tar.xz -o /tmp/futhark.tar.xz",
+        f"curl -fsSL {PINS['FUTHARK_URL']} -o /tmp/futhark.tar.xz",
+        f"echo '{PINS['FUTHARK_SHA256']}  /tmp/futhark.tar.xz' | sha256sum --check --status",
         "mkdir -p /opt/futhark",
         "tar -xJf /tmp/futhark.tar.xz -C /opt/futhark --strip-components=1",
         "ln -sf /opt/futhark/bin/futhark /usr/local/bin/futhark",
         "rm /tmp/futhark.tar.xz",
         "futhark --version",
+        f"test \"$(futhark --version | awk '{{print $2}}')\" = \"{PINS['FUTHARK_VERSION']}\" || "
+        f"(echo 'futhark version mismatch, expected {PINS['FUTHARK_VERSION']}' && exit 1)",
     )
     .env(
         {
-            "PATH": "/opt/zig-x86_64-linux-0.14.1:/opt/futhark/bin:"
+            "PATH": f"/opt/{_zig_archive}:/opt/futhark/bin:"
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
             "LD_LIBRARY_PATH": "/usr/local/cuda/lib64:/usr/local/cuda/lib64/stubs",
             "HF_HOME": "/data/hf_home",
@@ -102,8 +130,10 @@ image = (
     )
 )
 
+
 def _log(msg: str) -> None:
     print(f"[bench] {msg}", flush=True)
+
 
 def _terminate_process_group(proc: subprocess.Popen) -> None:
     if proc.poll() is not None:
@@ -199,12 +229,14 @@ def _run(
         raise SystemExit(f"command failed rc={proc.returncode}: {' '.join(cmd)}")
     return proc.returncode, out, dt
 
+
 def _write_report(report_dir: Path, name: str, content: str) -> None:
     report_dir.mkdir(parents=True, exist_ok=True)
     fp = report_dir / name
     with open(fp, "w", encoding="utf-8") as f:
         f.write(content)
     _log(f"report written: {fp}")
+
 
 def _count_nonempty_lines(path: Path) -> int:
     count = 0
@@ -263,42 +295,17 @@ def _download_finephrase(target_path: Path, cap: int) -> Tuple[int, int]:
     _log(f"downloaded {written} samples, {size} bytes -> {target_path}")
     return size, written
 
-def _run_futhark_kernels(project_dir: str, env: Dict[str, str]) -> None:
-    accel_dir = os.path.join(project_dir, "src", "hw", "accel")
-    _log("Futhark pkg sync")
-    _run(
-        ["futhark", "pkg", "sync"],
-        cwd=accel_dir,
-        env=env,
-        check=False,
-        timeout=180,
-    )
-    _log("Futhark CPU library build")
-    _run(
-        [
-            "futhark",
-            "c",
-            "--library",
-            os.path.join(accel_dir, "futhark_kernels.fut"),
-            "-o",
-            os.path.join(accel_dir, "futhark_kernels"),
-        ],
-        cwd=project_dir,
-        env=env,
-    )
-    _log("Futhark CUDA library build")
-    _run(
-        [
-            "futhark",
-            "cuda",
-            "--library",
-            os.path.join(accel_dir, "main.fut"),
-            "-o",
-            os.path.join(accel_dir, "main_gpu"),
-        ],
-        cwd=project_dir,
-        env=env,
-    )
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
 
 @app.function(
     image=image,
@@ -321,6 +328,9 @@ def prepare_cpu(run_id: int) -> Dict[str, Any]:
     result: Dict[str, Any] = {
         "run_id": run_id,
         "report_dir": str(report_dir),
+        "pinned_futhark_version": PINS["FUTHARK_VERSION"],
+        "pinned_futhark_sha256": PINS["FUTHARK_SHA256"],
+        "pinned_zig_version": PINS["ZIG_VERSION"],
         "phases": {},
     }
 
@@ -328,26 +338,63 @@ def prepare_cpu(run_id: int) -> Dict[str, Any]:
     _log(f"CPU PREPARE PHASE run_id={run_id}")
     _log("=" * 70)
 
-    _run(["zig", "version"], cwd=project_dir, env=env)
-    _run(["futhark", "--version"], cwd=project_dir, env=env)
+    _, zig_version_out, _ = _run(["zig", "version"], cwd=project_dir, env=env)
+    result["zig_version"] = zig_version_out.strip().splitlines()[-1].strip()
 
-    _run_futhark_kernels(project_dir, env)
+    _, futhark_version_out, _ = _run(["futhark", "--version"], cwd=project_dir, env=env)
+    futhark_version_line = futhark_version_out.strip().splitlines()[-1].strip()
+    result["futhark_version"] = futhark_version_line
+    parts = futhark_version_line.split()
+    if len(parts) < 2 or parts[0] != "Futhark" or parts[1] != PINS["FUTHARK_VERSION"]:
+        raise SystemExit(
+            f"pinned toolchain violation: expected 'Futhark {PINS['FUTHARK_VERSION']}', got '{futhark_version_line}'"
+        )
+
+    _log("=" * 70)
+    _log("PHASE A: CPU-target build + generated-futhark interface tests")
+    _log("=" * 70)
+    t0 = time.time()
+    rc_a, out_a, _ = _run(
+        ["zig", "build"],
+        cwd=project_dir,
+        env=env,
+        check=False,
+        timeout=3600,
+    )
+    result["phases"]["A_cpu_build"] = {
+        "returncode": rc_a,
+        "duration_s": round(time.time() - t0, 2),
+    }
+    _write_report(report_dir, "phase_a_cpu_build.log", out_a)
+    if rc_a != 0:
+        raise SystemExit(f"CPU build failed rc={rc_a}")
+
+    t0 = time.time()
+    rc_it, out_it, _ = _run(
+        ["zig", "build", "test-graph-interface", "-Doptimize=ReleaseSafe"],
+        cwd=project_dir,
+        env=env,
+        check=False,
+        timeout=3600,
+    )
+    result["phases"]["A_graph_interface_tests"] = {
+        "returncode": rc_it,
+        "duration_s": round(time.time() - t0, 2),
+    }
+    _write_report(report_dir, "phase_a_graph_interface_tests.log", out_it)
+    if rc_it != 0 or "All " not in out_it or " tests passed" not in out_it:
+        raise SystemExit("generated-futhark interface tests failed (rc or pass marker missing)")
 
     _log("=" * 70)
     _log("PHASE B: GPU-target build (-Dgpu=true)")
     _log("=" * 70)
     t0 = time.time()
     rc_b, out_b, _ = _run(
-        [
-            "zig",
-            "build",
-            "-Dgpu=true",
-            "-Doptimize=ReleaseSafe",
-        ],
+        ["zig", "build", "-Dgpu=true", "-Doptimize=ReleaseSafe"],
         cwd=project_dir,
         env=env,
         check=False,
-        timeout=1800,
+        timeout=3600,
     )
     result["phases"]["B_gpu_build"] = {
         "returncode": rc_b,
@@ -355,27 +402,44 @@ def prepare_cpu(run_id: int) -> Dict[str, Any]:
     }
     _write_report(report_dir, "phase_b_gpu_build.log", out_b)
 
+    manifest_path = Path(project_dir) / "zig-out" / "generated" / "main_gpu.manifest.json"
+    manifest: Optional[Dict[str, Any]] = None
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            manifest = None
+    result["generated_manifest"] = manifest
+    if manifest is None or manifest.get("futhark_version") != PINS["FUTHARK_VERSION"]:
+        raise SystemExit(
+            f"generated main_gpu manifest missing or built with unexpected futhark: {manifest_path}"
+        )
+    result["generated_header_sha256"] = manifest.get("header_sha256")
+
     inference_bin = Path(project_dir) / "zig-out" / "bin" / "jaide-inference-server"
     distributed_bin = Path(project_dir) / "zig-out" / "bin" / "jaide-distributed-futhark"
+    graph_gpu_test_bin = Path(project_dir) / "zig-out" / "bin" / "jaide-graph-gpu-test"
 
     build_target_dir = BUILD_MOUNT_PATH / f"run_{run_id}"
     build_target_dir.mkdir(parents=True, exist_ok=True)
 
-    if distributed_bin.exists():
-        shutil.copy2(str(distributed_bin), str(build_target_dir / "jaide-distributed-futhark"))
-        os.chmod(str(build_target_dir / "jaide-distributed-futhark"), 0o755)
-        result["distributed_binary_present"] = True
-    else:
-        result["distributed_binary_present"] = False
-        _log(f"WARN: distributed binary NOT built at {distributed_bin}")
+    for source, key in (
+        (distributed_bin, "distributed_binary_present"),
+        (inference_bin, "inference_binary_present"),
+        (graph_gpu_test_bin, "graph_gpu_test_binary_present"),
+    ):
+        if source.exists():
+            target = build_target_dir / source.name
+            shutil.copy2(str(source), str(target))
+            os.chmod(str(target), 0o755)
+            result[key] = True
+            result[f"{key.removesuffix('_present')}_sha256"] = _sha256_file(target)
+        else:
+            result[key] = False
+            _log(f"WARN: binary NOT built at {source}")
 
-    if inference_bin.exists():
-        shutil.copy2(str(inference_bin), str(build_target_dir / "jaide-inference-server"))
-        os.chmod(str(build_target_dir / "jaide-inference-server"), 0o755)
-        result["inference_binary_present"] = True
-    else:
-        result["inference_binary_present"] = False
-        _log(f"WARN: inference binary NOT built at {inference_bin}")
+    if not result.get("graph_gpu_test_binary_present"):
+        raise SystemExit("jaide-graph-gpu-test binary missing after GPU build")
 
     _log("=" * 70)
     _log(f"PHASE C-prep: dataset download ({SAMPLE_CAP} samples)")
@@ -404,6 +468,161 @@ def prepare_cpu(run_id: int) -> Dict[str, Any]:
     _log("=" * 70)
 
     return result
+
+
+_STAGE_RECORD_RE = re.compile(
+    r"^GRAPH_STAGE_RECORD rank=\d+ stage=([a-z_0-9]+) completed=(true|false) duration_ms=([0-9.]+)$"
+)
+_CONTRACT_RE = re.compile(
+    r"^GRAPH_CONTRACT rank=\d+ nodes=(\d+) edge_slots=(\d+) valid_edges=(\d+) sentinel_edges=(\d+)$"
+)
+_COMMIT_RE = re.compile(
+    r"^GRAPH_COMMIT rank=\d+ nodes=(\d+) active_cores=(\d+) local_edges=(\d+) cross_partition_edges=(\d+) total_ms=([0-9.]+)$"
+)
+_COORD_RE = re.compile(r"GPU coordinator initialized \(mode=([a-z_]+), nccl_initialized=(true|false)\)")
+
+EXPECTED_GRAPH_STAGES = [
+    "sample_hashing",
+    "accel_context_validation",
+    "futhark_input_creation",
+    "futhark_entry_invocation",
+    "futhark_synchronization",
+    "futhark_output_validation_hashes",
+    "futhark_output_validation_re_a",
+    "futhark_output_validation_im_a",
+    "futhark_output_validation_re_b",
+    "futhark_output_validation_im_b",
+    "futhark_output_validation_edge_srcs",
+    "futhark_output_validation_edge_tgts",
+    "output_shape_validation",
+    "futhark_host_buffer_allocation",
+    "futhark_download_hashes",
+    "futhark_download_re_a",
+    "futhark_download_im_a",
+    "futhark_download_re_b",
+    "futhark_download_im_b",
+    "futhark_download_edge_srcs",
+    "futhark_download_edge_tgts",
+    "graph_import",
+    "graph_integrity_validation",
+    "signal_propagation",
+    "relational_graph_distribution",
+    "graph_commit",
+    "distributed_synchronization",
+]
+
+
+def _assert_training_output(out: str, sample_count: int) -> Dict[str, Any]:
+    failures: List[str] = []
+    checks: List[Dict[str, Any]] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            failures.append(f"{name}: {detail}".rstrip(": "))
+
+    check("no_generic_nullpointer_escape", "error.NullPointer" not in out and "error: NullPointer" not in out,
+          "generic error.NullPointer escaped the graph pipeline")
+    check("no_stage_failure", "GRAPH_STAGE_FAILURE" not in out,
+          "a named graph stage failed")
+
+    stage_lines: Dict[str, Dict[str, Any]] = {}
+    for line in out.splitlines():
+        m = _STAGE_RECORD_RE.match(line.strip())
+        if m:
+            stage_lines[m.group(1)] = {
+                "completed": m.group(2) == "true",
+                "duration_ms": float(m.group(3)),
+            }
+    missing_stages = [s for s in EXPECTED_GRAPH_STAGES if s not in stage_lines]
+    incomplete_stages = [s for s in EXPECTED_GRAPH_STAGES if s in stage_lines and not stage_lines[s]["completed"]]
+    check("no_skipped_stage", not missing_stages, f"missing stages: {missing_stages}" if missing_stages else "")
+    check("all_stages_completed", not incomplete_stages,
+          f"incomplete stages: {incomplete_stages}" if incomplete_stages else "")
+
+    contract = None
+    for line in out.splitlines():
+        m = _CONTRACT_RE.match(line.strip())
+        if m:
+            contract = {
+                "nodes": int(m.group(1)),
+                "edge_slots": int(m.group(2)),
+                "valid_edges": int(m.group(3)),
+                "sentinel_edges": int(m.group(4)),
+            }
+    expected_nodes = min(sample_count, SAMPLE_CAP)
+    check("graph_contract_present", contract is not None, "GRAPH_CONTRACT marker missing")
+    if contract is not None:
+        check("graph_node_count_matches_samples", contract["nodes"] == expected_nodes,
+              f"nodes={contract['nodes']} expected={expected_nodes}")
+        check("graph_edge_slots_triple_nodes", contract["edge_slots"] == EDGE_SLOTS_PER_NODE * contract["nodes"],
+              f"edge_slots={contract['edge_slots']} expected={EDGE_SLOTS_PER_NODE * contract['nodes']}")
+        expected_valid = max(0, EDGE_SLOTS_PER_NODE * expected_nodes - GRAPH_SENTINEL_COUNT)
+        check("graph_valid_edge_count", contract["valid_edges"] == expected_valid,
+              f"valid_edges={contract['valid_edges']} expected={expected_valid}")
+        check("graph_sentinel_count", contract["sentinel_edges"] == GRAPH_SENTINEL_COUNT,
+              f"sentinel_edges={contract['sentinel_edges']} expected={GRAPH_SENTINEL_COUNT}")
+
+    commit = None
+    for line in out.splitlines():
+        m = _COMMIT_RE.match(line.strip())
+        if m:
+            commit = {
+                "nodes": int(m.group(1)),
+                "active_cores": int(m.group(2)),
+                "local_edges": int(m.group(3)),
+                "cross_partition_edges": int(m.group(4)),
+                "total_ms": float(m.group(5)),
+            }
+    check("graph_commit_present", commit is not None, "GRAPH_COMMIT marker missing")
+    if commit is not None:
+        check("graph_commit_nodes", commit["nodes"] == expected_nodes,
+              f"commit nodes={commit['nodes']} expected={expected_nodes}")
+        check("graph_commit_active_cores", commit["active_cores"] >= 1,
+              f"active_cores={commit['active_cores']}")
+        if contract is not None:
+            check("graph_edge_conservation",
+                  commit["local_edges"] + commit["cross_partition_edges"] == contract["valid_edges"],
+                  f"local={commit['local_edges']} cross={commit['cross_partition_edges']} valid={contract['valid_edges']}")
+
+    coordinator = None
+    for line in out.splitlines():
+        m = _COORD_RE.search(line)
+        if m:
+            coordinator = {"mode": m.group(1), "nccl_initialized": m.group(2) == "true"}
+    check("coordinator_mode_report", coordinator is not None, "coordinator mode line missing")
+    check("single_gpu_skips_nccl",
+          "Single-GPU mode: skipping NCCL ID exchange and communicator initialization" in out,
+          "single-GPU skip message missing")
+    check("no_single_gpu_nccl_init",
+          coordinator is not None and coordinator["nccl_initialized"] is False,
+          f"nccl_initialized={coordinator['nccl_initialized'] if coordinator else 'unknown'}")
+    check("no_nccl_id_exchange", "NCCL ID exchange path" not in out,
+          "NCCL ID exchange happened in single-GPU run")
+    check("probes_gpu_backend", "Knowledge graph construction: encoding" in out and "(GPU)" in out,
+          "graph construction did not start on GPU path")
+
+    training_began = "TRAINING_BEGIN" in out
+    check("training_began_after_graph", training_began, "TRAINING_BEGIN marker missing")
+
+    loss_steps = 0
+    for line in out.splitlines():
+        if "[Step " in line and "Loss:" in line:
+            loss_steps += 1
+    check("training_steps_progressed", training_began and loss_steps > 0,
+          f"loss step lines={loss_steps}")
+
+    return {
+        "checks": checks,
+        "failures": failures,
+        "stage_records": stage_lines,
+        "graph_contract": contract,
+        "graph_commit": commit,
+        "coordinator": coordinator,
+        "training_began": training_began,
+        "loss_step_lines": loss_steps,
+    }
+
 
 @app.function(
     image=image,
@@ -443,6 +662,8 @@ def run_gpu_train_and_infer(
         "learning_rate": LEARNING_RATE,
         "reasoning_cycles": REASONING_CYCLES,
         "relational_pass_interval": RELATIONAL_PASS_INTERVAL,
+        "futhark_version": prep_result.get("futhark_version"),
+        "generated_header_sha256": prep_result.get("generated_header_sha256"),
         "phases": {},
     }
 
@@ -455,34 +676,84 @@ def run_gpu_train_and_infer(
     _run(["lscpu"], cwd=project_dir, env=env, check=False, timeout=10)
 
     build_source_dir = BUILD_MOUNT_PATH / f"run_{run_id}"
-    distributed_bin_src = build_source_dir / "jaide-distributed-futhark"
-    inference_bin_src = build_source_dir / "jaide-inference-server"
-
     distributed_bin = Path("/tmp/jaide-distributed-futhark")
     inference_bin = Path("/tmp/jaide-inference-server")
+    graph_gpu_test_bin = Path("/tmp/jaide-graph-gpu-test")
 
-    if distributed_bin_src.exists():
-        shutil.copy2(str(distributed_bin_src), str(distributed_bin))
-        os.chmod(str(distributed_bin), 0o755)
-        _log(f"distributed binary staged: {distributed_bin}")
-    else:
-        _log(f"ERROR: distributed binary missing from {distributed_bin_src}")
-
-    if inference_bin_src.exists():
-        shutil.copy2(str(inference_bin_src), str(inference_bin))
-        os.chmod(str(inference_bin), 0o755)
-        _log(f"inference binary staged: {inference_bin}")
-    else:
-        _log(f"WARN: inference binary missing from {inference_bin_src}")
+    for source, target in (
+        (build_source_dir / "jaide-distributed-futhark", distributed_bin),
+        (build_source_dir / "jaide-inference-server", inference_bin),
+        (build_source_dir / "jaide-graph-gpu-test", graph_gpu_test_bin),
+    ):
+        if source.exists():
+            shutil.copy2(str(source), str(target))
+            os.chmod(str(target), 0o755)
+            _log(f"staged binary: {target}")
+        else:
+            _log(f"ERROR: binary missing from {source}")
 
     dataset_meta = prep_result.get("phases", {}).get("C_prep_dataset", {})
     dataset_path = dataset_meta.get("dataset_path")
     sample_count = dataset_meta.get("sample_count", 0)
 
+    if not graph_gpu_test_bin.exists():
+        result["phases"]["B2_gpu_pipeline_test"] = {"error": "graph gpu test binary missing"}
+        result["hard_failures"] = ["graph_gpu_test_binary_missing"]
+    else:
+        _log("=" * 70)
+        _log("PHASE B2: GPU GRAPH PIPELINE TEST (contract, coordinator, 50000-node graph)")
+        _log("=" * 70)
+        t0 = time.time()
+        rc_gt, out_gt, _ = _run(
+            [str(graph_gpu_test_bin)],
+            cwd=project_dir,
+            env=env,
+            check=False,
+            timeout=7200,
+        )
+        gt_failures: List[str] = []
+        if rc_gt != 0:
+            gt_failures.append(f"graph gpu test exit code {rc_gt}")
+        if "GRAPH_GPU_TEST_FAIL" in out_gt:
+            gt_failures.append("GRAPH_GPU_TEST_FAIL marker present")
+        if "GRAPH_GPU_TEST PASS" not in out_gt:
+            gt_failures.append("GRAPH_GPU_TEST PASS marker missing")
+        if "GRAPH_GPU_TEST_COORDINATOR mode=single_gpu nccl_initialized=false" not in out_gt:
+            gt_failures.append("single-GPU coordinator did not avoid NCCL")
+        gt_stages = [
+            line.split("name=")[1].split(" ")[0]
+            for line in out_gt.splitlines()
+            if line.startswith("GRAPH_GPU_TEST_STAGE")
+        ]
+        for required_stage in (
+            "coordinator_single_gpu",
+            "negative_input_checks",
+            "cuda_context",
+            "encode_size_1",
+            "propagate_50000",
+            "distribute_50000",
+            "encode_size_50000",
+        ):
+            if required_stage not in gt_stages:
+                gt_failures.append(f"missing gpu test stage: {required_stage}")
+        result["phases"]["B2_gpu_pipeline_test"] = {
+            "returncode": rc_gt,
+            "duration_s": round(time.time() - t0, 2),
+            "stages_ok": gt_stages,
+            "failures": gt_failures,
+        }
+        _write_report(report_dir, "phase_b2_gpu_pipeline_test.log", out_gt)
+        if gt_failures:
+            result["hard_failures"] = [f"gpu_pipeline_test: {f}" for f in gt_failures]
+            report_volume.commit()
+            return result
+
     if not distributed_bin.exists():
         result["phases"]["C_training_convergence"] = {"skipped": "distributed binary missing"}
+        result["hard_failures"] = result.get("hard_failures", []) + ["distributed_binary_missing"]
     elif not dataset_path or sample_count <= 0:
         result["phases"]["C_training_convergence"] = {"skipped": "dataset not prepared"}
+        result["hard_failures"] = result.get("hard_failures", []) + ["dataset_not_prepared"]
     else:
         _log("=" * 70)
         _log(f"PHASE C: TRAINING ({sample_count} samples, {EPOCHS} epochs, dim={MODEL_DIM})")
@@ -491,8 +762,6 @@ def run_gpu_train_and_infer(
         train_env = env.copy()
         train_env["WORLD_SIZE"] = "1"
         train_env["RANK"] = "0"
-        train_env["MASTER_ADDR"] = "127.0.0.1"
-        train_env["MASTER_PORT"] = "29500"
         train_env["JAIDE_EPOCHS"] = str(EPOCHS)
         train_env["JAIDE_DATASET"] = str(dataset_path)
         train_env["JAIDE_MODEL_DIM"] = str(MODEL_DIM)
@@ -508,22 +777,10 @@ def run_gpu_train_and_infer(
         vocab_file = Path("/checkpoints/tokenizer.vocab")
         if vocab_file.is_file() and vocab_file.stat().st_size > 0:
             train_env["JAIDE_VOCAB_READY"] = "1"
-            _log(f"existing vocab found at {vocab_file} ({vocab_file.stat().st_size} bytes), skipping BPE training (JAIDE_VOCAB_READY=1)")
+            _log(f"existing vocab found at {vocab_file} ({vocab_file.stat().st_size} bytes), reusing trained BPE")
         else:
             train_env.pop("JAIDE_VOCAB_READY", None)
             _log(f"no valid vocab at {vocab_file}, BPE training will run on rank 0")
-        train_env["NCCL_DEBUG"] = "WARN"
-        train_env["NCCL_IB_DISABLE"] = "1"
-        train_env["NCCL_SOCKET_IFNAME"] = "lo"
-        train_env["NCCL_P2P_DISABLE"] = "0"
-        train_env["NCCL_SHM_DISABLE"] = "0"
-        train_env["NCCL_NVLS_ENABLE"] = "0"
-        train_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-
-        for stale in ["/tmp/jaide_nccl_id", "/tmp/jaide_nccl_id.ready"]:
-            p = Path(stale)
-            if p.exists():
-                p.unlink()
 
         t0 = time.time()
         rc_c, out_c, _ = _run(
@@ -566,6 +823,20 @@ def run_gpu_train_and_infer(
             except (json.JSONDecodeError, OSError):
                 pass
 
+        audit = _assert_training_output(out_c, sample_count)
+
+        if rc_c != 0:
+            audit["failures"].append(f"training process exited with code {rc_c}")
+            audit["checks"].append({"name": "zero_exit_code", "ok": False, "detail": str(rc_c)})
+
+        nccl_id_path = Path("/tmp/jaide_nccl_id")
+        nccl_ready_path = Path("/tmp/jaide_nccl_id.ready")
+        nccl_artifacts_created = nccl_id_path.exists() or nccl_ready_path.exists()
+        if nccl_artifacts_created:
+            audit["failures"].append("NCCL ID exchange files were created in a single-GPU run")
+            audit["checks"].append({"name": "no_single_gpu_nccl_files", "ok": False,
+                                    "detail": str([str(nccl_id_path), str(nccl_ready_path)])})
+
         result["phases"]["C_training_convergence"] = {
             "returncode": rc_c,
             "duration_s": round(phase_c_duration, 2),
@@ -575,6 +846,13 @@ def run_gpu_train_and_infer(
             "last_loss": loss_curve[-1][1] if loss_curve else None,
             "epoch_metrics": epoch_metrics,
             "training_metrics_json": training_metrics_json,
+            "training_began": audit["training_began"],
+            "stage_records": audit["stage_records"],
+            "graph_contract": audit["graph_contract"],
+            "graph_commit": audit["graph_commit"],
+            "coordinator": audit["coordinator"],
+            "pipeline_checks": audit["checks"],
+            "pipeline_failures": audit["failures"],
             "converged": (
                 len(loss_curve) >= 2 and loss_curve[-1][1] < loss_curve[0][1]
             ) if loss_curve else False,
@@ -586,9 +864,15 @@ def run_gpu_train_and_infer(
             "\n".join(json.dumps({"step": s, "loss": l}) for s, l in loss_curve),
         )
         checkpoint_volume.commit()
+        if audit["failures"]:
+            result["hard_failures"] = result.get("hard_failures", []) + [
+                f"training_pipeline: {f}" for f in audit["failures"]
+            ]
 
     if not inference_bin.exists():
         result["phases"]["D_inference"] = {"skipped": "inference binary missing"}
+    elif result.get("hard_failures"):
+        result["phases"]["D_inference"] = {"skipped": "hard failures in earlier phases"}
     else:
         _log("=" * 70)
         _log("PHASE D: INFERENCE SERVER SMOKE TEST")
@@ -601,7 +885,6 @@ def run_gpu_train_and_infer(
         inf_env = env.copy()
         if model_path:
             inf_env["JAIDE_MODEL_PATH"] = model_path
-        inf_env.setdefault("NCCL_DEBUG", "WARN")
 
         srv_log_path = report_dir / "phase_d_server.log"
         srv_f = open(srv_log_path, "w")
@@ -708,6 +991,7 @@ def run_gpu_train_and_infer(
 
     return result
 
+
 @app.local_entrypoint()
 def main():
     if MODEL_DIM <= 0 or MODEL_DIM % 2 != 0:
@@ -731,6 +1015,7 @@ def main():
         raise ValueError("JAIDE_BENCH_LR must be finite and positive")
     run_id = int(time.time())
     _log(f"launching run_id={run_id}")
+    _log(f"pinned toolchain: Zig {PINS['ZIG_VERSION']}, Futhark {PINS['FUTHARK_VERSION']} (sha256 {PINS['FUTHARK_SHA256']})")
 
     _log("STEP 1: prepare_cpu")
     prep_result = prepare_cpu.remote(run_id)
@@ -739,18 +1024,18 @@ def main():
     print("=" * 70)
     print(json.dumps(prep_result, indent=2, default=str))
 
-    if not prep_result.get("distributed_binary_present"):
-        print("\n" + "=" * 70)
-        print("ABORT: distributed binary was not built")
-        print("=" * 70)
-        return
-
+    aborts: List[str] = []
+    for key in ("distributed_binary_present", "inference_binary_present", "graph_gpu_test_binary_present"):
+        if not prep_result.get(key):
+            aborts.append(f"{key}=false")
     dataset_ok = prep_result.get("phases", {}).get("C_prep_dataset", {}).get("sample_count", 0) > 0
     if not dataset_ok:
+        aborts.append("dataset not prepared")
+    if aborts:
         print("\n" + "=" * 70)
-        print("ABORT: dataset not prepared")
+        print(f"ABORT: {aborts}")
         print("=" * 70)
-        return
+        sys.exit(1)
 
     _log("STEP 2: run_gpu_train_and_infer")
     gpu_result = run_gpu_train_and_infer.remote(run_id, prep_result)
@@ -768,3 +1053,16 @@ def main():
     print("FINAL RESULT")
     print("=" * 70)
     print(json.dumps(final, indent=2, default=str))
+
+    hard_failures = gpu_result.get("hard_failures") or []
+    training_failures = gpu_result.get("phases", {}).get("C_training_convergence", {}).get("pipeline_failures") or []
+    if hard_failures or training_failures:
+        print("\n" + "=" * 70)
+        print("VERDICT: FAIL")
+        for failure in list(hard_failures) + list(training_failures):
+            print(f"  - {failure}")
+        print("=" * 70)
+        sys.exit(1)
+    print("\n" + "=" * 70)
+    print("VERDICT: PASS")
+    print("=" * 70)

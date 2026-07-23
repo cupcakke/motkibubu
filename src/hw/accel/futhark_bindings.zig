@@ -83,8 +83,6 @@ pub extern "c" fn futhark_values_f16_3d_to_f32(ctx: ?*struct_futhark_context, ar
 
 pub extern "c" fn futhark_values_raw_f16_1d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f16_1d) ?*anyopaque;
 pub extern "c" fn futhark_values_raw_f16_2d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f16_2d) ?*anyopaque;
-pub extern "c" fn futhark_shape_f16_1d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f16_1d, dims: ?[*]i64) c_int;
-pub extern "c" fn futhark_shape_f16_2d(ctx: ?*struct_futhark_context, arr: ?*struct_futhark_f16_2d, dims: ?[*]i64) c_int;
 
 pub extern "c" fn futhark_new_f32_1d(ctx: ?*struct_futhark_context, data: ?[*]const f32, dim0: i64) ?*struct_futhark_f32_1d;
 pub extern "c" fn futhark_new_f32_2d(ctx: ?*struct_futhark_context, data: ?[*]const f32, dim0: i64, dim1: i64) ?*struct_futhark_f32_2d;
@@ -231,7 +229,6 @@ pub extern "c" fn futhark_entry_compute_initial_grad_l2_masked(
     in2_lengths: ?*const struct_futhark_i64_1d,
 ) c_int;
 
-
 pub extern "c" fn futhark_entry_batch_gradients_full(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_opaque_tup3_grad_full,
@@ -345,7 +342,6 @@ pub extern "c" fn futhark_entry_embedding_backward_padded(
     clip_norm: f32,
 ) c_int;
 
-
 pub extern "c" fn futhark_entry_embedding_update(
     ctx: ?*struct_futhark_context,
     out: ?*?*struct_futhark_f16_2d,
@@ -433,16 +429,3 @@ pub inline fn futhark_project_opaque_tup3_spectral_2(
 ) c_int {
     return futhark_project_opaque_tup3_arr2d_f16_arr1d_f32_arr1d_f32_2(ctx, out, obj);
 }
-
-pub extern "c" fn futhark_entry_graph_batch_encode(
-    ctx: ?*struct_futhark_context,
-    out_hashes: ?*?*struct_futhark_u64_1d,
-    out_re_a: ?*?*struct_futhark_f32_1d,
-    out_im_a: ?*?*struct_futhark_f32_1d,
-    out_re_b: ?*?*struct_futhark_f32_1d,
-    out_im_b: ?*?*struct_futhark_f32_1d,
-    out_edge_srcs: ?*?*struct_futhark_i64_1d,
-    out_edge_tgts: ?*?*struct_futhark_i64_1d,
-    data_hashes: ?*struct_futhark_u64_1d,
-    seed: u64,
-) c_int;

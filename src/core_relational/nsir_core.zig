@@ -8,6 +8,16 @@ const Complex = std.math.Complex;
 const Mutex = std.Thread.Mutex;
 const core_tensor = @import("../core/tensor.zig");
 const core_memory = @import("../core/memory.zig");
+const graph_import = @import("graph_import.zig");
+
+pub const graph_contract = graph_import;
+
+pub const BulkImportStats = struct {
+    node_count: usize,
+    edge_slot_count: usize,
+    valid_edge_count: usize,
+    sentinel_count: usize,
+};
 
 pub const EdgeQuality = enum(u8) {
     superposition = 0,
@@ -575,6 +585,7 @@ pub const SelfSimilarRelationalGraph = struct {
         const lookup_id = node.id;
 
         if (self.nodes.getPtr(lookup_id)) |existing| {
+            try self.syncQuantumRegisterValue(existing.id, node.qubit);
             self.allocator.free(existing.data);
             existing.data = node.data;
             node.data = &[_]u8{};
@@ -583,27 +594,30 @@ pub const SelfSimilarRelationalGraph = struct {
             freeMapStringBytes(&existing.metadata, self.allocator);
             existing.metadata = node.metadata;
             node.metadata = StringHashMap([]u8).init(self.allocator);
-
-            try self.syncQuantumRegisterValue(existing.id, node.qubit);
-
             node.deinit();
         } else {
             const map_key = try dupeBytes(self.allocator, node.id);
-            errdefer self.allocator.free(map_key);
+            var map_key_consumed = false;
+            var node_consumed = false;
+            defer if (!node_consumed) node.deinit();
+            defer if (!map_key_consumed) self.allocator.free(map_key);
 
             self.nodes.put(map_key, node) catch |err| {
                 return err;
             };
+            map_key_consumed = true;
 
             const entry = self.nodes.getPtr(lookup_id).?;
-            errdefer {
+            self.syncQuantumRegisterValue(entry.id, entry.qubit) catch |err| {
                 if (self.nodes.fetchRemove(entry.id)) |removed| {
                     self.allocator.free(removed.key);
                     var v = removed.value;
                     v.deinit();
+                    node_consumed = true;
                 }
-            }
-            try self.syncQuantumRegisterValue(entry.id, entry.qubit);
+                return err;
+            };
+            node_consumed = true;
         }
 
         self.markTopologyDirty();
@@ -1339,6 +1353,50 @@ pub const SelfSimilarRelationalGraph = struct {
         return tensor;
     }
 
+    fn rollbackRemoveCanonicalId(self: *SelfSimilarRelationalGraph, canonical: []const u8) void {
+        while (true) {
+            var found: ?EdgeKey = null;
+            var ed_it = self.edges.iterator();
+            while (ed_it.next()) |e| {
+                if (std.mem.eql(u8, e.key_ptr.source, canonical) or std.mem.eql(u8, e.key_ptr.target, canonical)) {
+                    found = e.key_ptr.*;
+                    break;
+                }
+            }
+            const k = found orelse break;
+            if (self.edges.fetchRemove(k)) |removed| {
+                var lst = removed.value;
+                for (lst.items) |*edge| edge.deinit();
+                lst.deinit();
+            }
+        }
+
+        while (true) {
+            var found: ?PairKey = null;
+            var ent_it = self.entanglements.iterator();
+            while (ent_it.next()) |e| {
+                if (std.mem.eql(u8, e.key_ptr.a, canonical) or std.mem.eql(u8, e.key_ptr.b, canonical)) {
+                    found = e.key_ptr.*;
+                    break;
+                }
+            }
+            const k = found orelse break;
+            _ = self.entanglements.remove(k);
+        }
+
+        if (self.quantum_register.fetchRemove(canonical)) |removed| {
+            self.allocator.free(removed.key);
+        }
+
+        if (self.nodes.fetchRemove(canonical)) |removed| {
+            self.allocator.free(removed.key);
+            var v = removed.value;
+            v.deinit();
+        }
+
+        self.markTopologyDirty();
+    }
+
     pub fn bulkImportFromGPU(
         self: *SelfSimilarRelationalGraph,
         hashes: []const u64,
@@ -1348,22 +1406,43 @@ pub const SelfSimilarRelationalGraph = struct {
         im_b: []const f32,
         edge_srcs: []const i64,
         edge_tgts: []const i64,
-    ) !void {
-        if (hashes.len == 0) return;
+    ) !BulkImportStats {
+        if (hashes.len == 0) return graph_import.GraphImportError.EmptyGraphImport;
         if (re_a.len != hashes.len or im_a.len != hashes.len or
             re_b.len != hashes.len or im_b.len != hashes.len)
         {
-            return error.InvalidDimensions;
+            return graph_import.GraphImportError.InvalidDimensions;
         }
-        if (edge_srcs.len != edge_tgts.len) return error.InvalidDimensions;
 
-        var id_bufs = try self.allocator.alloc([16]u8, hashes.len);
+        try graph_import.validateQubitComponents(re_a, im_a, re_b, im_b);
+
+        const slot_stats = try graph_import.validateEdgeSlotBank(
+            edge_srcs,
+            edge_tgts,
+            hashes.len,
+        );
+
+        var id_bufs = try self.allocator.alloc([graph_import.NODE_ID_HEX_LENGTH]u8, hashes.len);
         defer self.allocator.free(id_bufs);
 
-        for (hashes, 0..) |hash, i| {
-            _ = try std.fmt.bufPrint(&id_bufs[i], "{x:0>16}", .{hash});
+        try graph_import.generateNodeIdsHashed(hashes, id_bufs, self.allocator);
+
+        for (id_bufs) |*buf| {
+            if (self.nodes.contains(buf)) {
+                return graph_import.GraphImportError.NodeAlreadyExists;
+            }
         }
 
+        try self.nodes.ensureTotalCapacity(@intCast(hashes.len));
+        try self.edges.ensureTotalCapacity(@intCast(slot_stats.valid_edge_count));
+
+        var nodes_inserted: usize = 0;
+        errdefer {
+            for (id_bufs[0..nodes_inserted]) |*buf| {
+                const canonical = self.canonicalIdPtr(buf) orelse continue;
+                self.rollbackRemoveCanonicalId(canonical);
+            }
+        }
         for (hashes, 0..) |_, i| {
             var q = Qubit.init(
                 Complex(f64).init(@floatCast(re_a[i]), @floatCast(im_a[i])),
@@ -1372,14 +1451,19 @@ pub const SelfSimilarRelationalGraph = struct {
             q.normalizeInPlace();
             const node = try Node.init(self.allocator, &id_bufs[i], &id_bufs[i], q, 0.0);
             try self.addNode(node);
+            nodes_inserted += 1;
         }
+        if (nodes_inserted != hashes.len) return error.GraphImportNodeCountMismatch;
 
+        var edges_inserted: usize = 0;
         for (edge_srcs, edge_tgts) |src_i64, tgt_i64| {
             if (src_i64 < 0 or tgt_i64 < 0) continue;
             const src_idx = @as(usize, @intCast(src_i64));
             const tgt_idx = @as(usize, @intCast(tgt_i64));
-            if (src_idx >= hashes.len or tgt_idx >= hashes.len) continue;
-            if (src_idx == tgt_idx) continue;
+            if (src_idx >= hashes.len or tgt_idx >= hashes.len) {
+                return graph_import.GraphImportError.EdgeIndexOutOfRange;
+            }
+            if (src_idx == tgt_idx) return graph_import.GraphImportError.SelfEdge;
             const e = try Edge.init(
                 self.allocator,
                 &id_bufs[src_idx],
@@ -1389,13 +1473,50 @@ pub const SelfSimilarRelationalGraph = struct {
                 Complex(f64).init(0.0, 0.0),
                 0.0,
             );
-            self.addEdge(&id_bufs[src_idx], &id_bufs[tgt_idx], e) catch |err| switch (err) {
-                error.SourceNodeNotFound, error.TargetNodeNotFound => {},
-                else => return err,
-            };
+            try self.addEdge(&id_bufs[src_idx], &id_bufs[tgt_idx], e);
+            edges_inserted += 1;
+        }
+        if (edges_inserted != slot_stats.valid_edge_count) {
+            return error.GraphImportEdgeCountMismatch;
         }
 
         self.markTopologyDirty();
+        return .{
+            .node_count = nodes_inserted,
+            .edge_slot_count = slot_stats.edge_slot_count,
+            .valid_edge_count = edges_inserted,
+            .sentinel_count = slot_stats.sentinel_count,
+        };
+    }
+
+    pub fn validateGraphIntegrity(self: *const SelfSimilarRelationalGraph) !void {
+        var node_iter = self.nodes.iterator();
+        while (node_iter.next()) |entry| {
+            const node = entry.value_ptr;
+            const ns = node.qubit.normSquared();
+            if (!std.math.isFinite(ns) or ns <= 0.0) {
+                return error.GraphIntegrityInvalidQubit;
+            }
+        }
+
+        var edge_iter = self.edges.iterator();
+        while (edge_iter.next()) |entry| {
+            const key = entry.key_ptr.*;
+            if (self.nodes.get(key.source) == null) {
+                return error.GraphIntegrityMissingSourceNode;
+            }
+            if (self.nodes.get(key.target) == null) {
+                return error.GraphIntegrityMissingTargetNode;
+            }
+            if (std.mem.eql(u8, key.source, key.target)) {
+                return error.GraphIntegritySelfEdge;
+            }
+            for (entry.value_ptr.items) |edge| {
+                if (!std.math.isFinite(edge.weight)) {
+                    return error.GraphIntegrityInvalidWeight;
+                }
+            }
+        }
     }
 };
 

@@ -26,6 +26,8 @@ const VPU = core_relational.VPU;
 const PatternLocation = core_relational.PatternLocation;
 const Tensor = @import("../core/tensor.zig").Tensor;
 const sfd = @import("../optimizer/sfd.zig");
+const graph_encode = @import("../hw/accel/graph_encode.zig");
+const graph_stage = @import("graph_stage.zig");
 
 const _use_futhark_2d = FutharkArray2DF16;
 const _use_futhark_1d = FutharkArray1DF16;
@@ -1319,6 +1321,195 @@ pub const DistributedTrainerFuthark = struct {
         return samples.toOwnedSlice();
     }
 
+    pub const GraphCommitStats = struct {
+        node_count: usize,
+        edge_slot_count: usize,
+        valid_edge_count: usize,
+        sentinel_edge_count: usize,
+        distribution_active_cores: usize,
+        distribution_local_edges: usize,
+        distribution_cross_partition_edges: usize,
+        total_duration_ns: u64,
+    };
+
+    fn failGraphStage(
+        tracker: *graph_stage.GraphStageTracker,
+        stage: graph_stage.GraphStageId,
+        err: anyerror,
+    ) void {
+        tracker.markFailure(stage, err);
+    }
+
+    fn markEncodeSubStagesCompleted(tracker: *graph_stage.GraphStageTracker, total_ns: u64) void {
+        const EncodeStages = [_]graph_stage.GraphStageId{
+            .futhark_input_creation,
+            .futhark_entry_invocation,
+            .futhark_synchronization,
+            .futhark_output_validation_hashes,
+            .futhark_output_validation_re_a,
+            .futhark_output_validation_im_a,
+            .futhark_output_validation_re_b,
+            .futhark_output_validation_im_b,
+            .futhark_output_validation_edge_srcs,
+            .futhark_output_validation_edge_tgts,
+            .output_shape_validation,
+            .futhark_host_buffer_allocation,
+            .futhark_download_hashes,
+            .futhark_download_re_a,
+            .futhark_download_im_a,
+            .futhark_download_re_b,
+            .futhark_download_im_b,
+            .futhark_download_edge_srcs,
+            .futhark_download_edge_tgts,
+        };
+        for (EncodeStages) |stage| {
+            tracker.markBegin(stage);
+            const attributed: u64 = if (stage == .futhark_entry_invocation) total_ns else 0;
+            tracker.markEnd(stage, attributed);
+        }
+    }
+
+    pub fn constructDatasetGraph(
+        self: *DistributedTrainerFuthark,
+        sample_hashes: []const u64,
+        seed: u64,
+        tracker: *graph_stage.GraphStageTracker,
+    ) !GraphCommitStats {
+        var total_timer = try std.time.Timer.start();
+
+        var stage_timer = try std.time.Timer.start();
+        tracker.markBegin(.accel_context_validation);
+        if (self.accelerator.ctx.ctx == null) {
+            failGraphStage(tracker, .accel_context_validation, error.GraphAcceleratorContextLost);
+            return error.GraphAcceleratorContextLost;
+        }
+        tracker.markEnd(.accel_context_validation, stage_timer.read());
+
+        stage_timer.reset();
+        tracker.markBegin(.futhark_input_creation);
+        var encode_diag: graph_encode.GraphDiagnostics = undefined;
+        var gpu_result = graph_encode.encodeGraphBatch(
+            @ptrCast(self.accelerator.ctx.ctx),
+            sample_hashes,
+            seed,
+            &encode_diag,
+        ) catch |err| {
+            tracker.recordEncodeDiagnostics(encode_diag);
+            const failed_stage = graph_stage.stageForEncodeError(err);
+            failGraphStage(tracker, failed_stage, err);
+            return err;
+        };
+        tracker.recordEncodeDiagnostics(encode_diag);
+        defer gpu_result.deinit();
+        markEncodeSubStagesCompleted(tracker, stage_timer.read());
+
+        stage_timer.reset();
+        tracker.markBegin(.graph_import);
+        const temp_graph_ptr = self.allocator.create(SelfSimilarRelationalGraph) catch |err| {
+            failGraphStage(tracker, .graph_import, err);
+            return err;
+        };
+        var temp_graph_destroy_pending = true;
+        defer if (temp_graph_destroy_pending) self.allocator.destroy(temp_graph_ptr);
+        temp_graph_ptr.* = SelfSimilarRelationalGraph.init(self.allocator) catch |err| {
+            failGraphStage(tracker, .graph_import, err);
+            return err;
+        };
+        var temp_graph_deinit_pending = true;
+        defer if (temp_graph_deinit_pending) temp_graph_ptr.deinit();
+
+        const import_stats = temp_graph_ptr.bulkImportFromGPU(
+            gpu_result.hashes,
+            gpu_result.re_a,
+            gpu_result.im_a,
+            gpu_result.re_b,
+            gpu_result.im_b,
+            gpu_result.edge_srcs,
+            gpu_result.edge_tgts,
+        ) catch |err| {
+            failGraphStage(tracker, .graph_import, err);
+            return err;
+        };
+        tracker.markEnd(.graph_import, stage_timer.read());
+
+        stage_timer.reset();
+        tracker.markBegin(.graph_integrity_validation);
+        temp_graph_ptr.validateGraphIntegrity() catch |err| {
+            failGraphStage(tracker, .graph_integrity_validation, err);
+            return err;
+        };
+        tracker.markEnd(.graph_integrity_validation, stage_timer.read());
+
+        stage_timer.reset();
+        tracker.markBegin(.signal_propagation);
+        var temp_engine = SignalPropagationEngine.init(
+            self.allocator,
+            temp_graph_ptr,
+            &self.crev_kernel.flow_analyzer,
+        );
+        defer temp_engine.deinit();
+        temp_engine.propagateStep() catch |err| {
+            failGraphStage(tracker, .signal_propagation, err);
+            return err;
+        };
+        temp_graph_ptr.validateGraphIntegrity() catch |err| {
+            failGraphStage(tracker, .signal_propagation, err);
+            return err;
+        };
+        tracker.markEnd(.signal_propagation, stage_timer.read());
+
+        stage_timer.reset();
+        tracker.markBegin(.relational_graph_distribution);
+        var temp_r_gpu = RelationalGraphProcessingUnit.init(
+            self.allocator,
+            self.config.relational_gpu_rows,
+            self.config.relational_gpu_columns,
+        ) catch |err| {
+            failGraphStage(tracker, .relational_graph_distribution, err);
+            return err;
+        };
+        var temp_r_gpu_live = true;
+        defer if (temp_r_gpu_live) temp_r_gpu.deinit();
+        const dist_stats = temp_r_gpu.distributeGraph(temp_graph_ptr) catch |err| {
+            failGraphStage(tracker, .relational_graph_distribution, err);
+            return err;
+        };
+        tracker.markEnd(.relational_graph_distribution, stage_timer.read());
+
+        stage_timer.reset();
+        tracker.markBegin(.graph_commit);
+        self.signal_engine.deinit();
+        self.signal_engine.* = SignalPropagationEngine.init(
+            self.allocator,
+            temp_graph_ptr,
+            &self.crev_kernel.flow_analyzer,
+        );
+
+        const old_graph = self.nsir_graph;
+        self.nsir_graph = temp_graph_ptr;
+        temp_graph_deinit_pending = false;
+        temp_graph_destroy_pending = false;
+        old_graph.deinit();
+        self.allocator.destroy(old_graph);
+
+        var old_r_gpu = self.r_gpu;
+        self.r_gpu = temp_r_gpu;
+        temp_r_gpu_live = false;
+        old_r_gpu.deinit();
+        tracker.markEnd(.graph_commit, stage_timer.read());
+
+        return GraphCommitStats{
+            .node_count = import_stats.node_count,
+            .edge_slot_count = import_stats.edge_slot_count,
+            .valid_edge_count = import_stats.valid_edge_count,
+            .sentinel_edge_count = import_stats.sentinel_count,
+            .distribution_active_cores = dist_stats.active_core_count,
+            .distribution_local_edges = dist_stats.total_local_edge_count,
+            .distribution_cross_partition_edges = dist_stats.cross_partition_edge_count,
+            .total_duration_ns = total_timer.read(),
+        };
+    }
+
     pub fn trainEpoch(self: *DistributedTrainerFuthark, samples: [][]const u8) !f32 {
         if (self.local_batch_size == 0) return TrainerError.InvalidBatchSize;
 
@@ -1360,7 +1551,7 @@ pub const DistributedTrainerFuthark = struct {
             }
         }
 
-        const reduce_buf = [2]f64{total_weighted_loss, total_sample_weight};
+        const reduce_buf = [2]f64{ total_weighted_loss, total_sample_weight };
         var reduce_f32 = [2]f32{
             @as(f32, @floatCast(reduce_buf[0])),
             @as(f32, @floatCast(reduce_buf[1])),
@@ -1528,7 +1719,7 @@ pub const DistributedTrainerFuthark = struct {
             }
         }
 
-        self.r_gpu.distributeGraph(self.nsir_graph) catch |err| {
+        _ = self.r_gpu.distributeGraph(self.nsir_graph) catch |err| {
             std.debug.print("[Rank {d}] WARN: r_gpu.distributeGraph failed: {}\n", .{ self.coordinator.rank, err });
         };
 
@@ -2593,7 +2784,6 @@ pub const DistributedTrainerFuthark = struct {
         std.debug.print("Checkpoint loaded from {s} at step {d}\n", .{ path, self.global_step });
     }
 
-
     fn ensureSpectralState(
         self: *DistributedTrainerFuthark,
         rows: usize,
@@ -2726,7 +2916,7 @@ pub const DistributedTrainerFuthark = struct {
         try self.fnds_manager.addPatternToIndex(index_id, text_bytes, pattern_location);
         pattern_transferred = true;
 
-        try self.r_gpu.distributeGraph(self.knowledge_nsir_graph);
+        _ = try self.r_gpu.distributeGraph(self.knowledge_nsir_graph);
         try self.signal_engine.propagateStep();
     }
 };

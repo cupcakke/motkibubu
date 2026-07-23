@@ -939,7 +939,9 @@ pub const InferenceServer = struct {
 
             if (self.r_gpu) |*rg| {
                 if (self.nsir_graph) |*graph| {
-                    rg.distributeGraph(graph) catch {};
+                    _ = rg.distributeGraph(graph) catch |err| {
+                        std.debug.print("WARN: r_gpu.distributeGraph failed during inference refresh: {}\n", .{err});
+                    };
                 }
             }
 

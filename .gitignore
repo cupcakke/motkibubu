@@ -1,0 +1,6 @@
+.zig-cache/
+zig-out/
+src/hw/accel/lib/
+__pycache__/
+*.pyc
+.venv/
